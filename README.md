@@ -1,0 +1,70 @@
+# SQOPE: Score-based Queue-aware Optimization for Prioritized Escalation
+
+Code, data and results of the paper
+
+> V. Blanco. *Score-Based Queue-Aware Optimization for Prioritized Escalation with Backlog Guarantees.* 2026.
+
+SQOPE decides together a classifier that gives a score to each case, the threshold to send a case to review, and the number of
+reviewers, with a limit on the probability of a large backlog.
+
+## Content
+
+| Folder | Content |
+|---|---|
+| `code/` | Model, methods and experiments |
+| `data/` | Data of the building complaints, and instructions to get the fraud data ([details](data/README.md)) |
+| `results/` | Results of each instance and method |
+
+| File in `code/` | Content | In the paper |
+|---|---|---|
+| `sqope.py` | Mixed-integer exponential-cone model (MOSEK), exact thresholds and staffing for a given score, evaluation of a policy | Model |
+| `search.py` | Local search on the direction of the score | Policies of SQOPE |
+| `methods.py` | SQOPE and the benchmark methods, selection of `C`, cost at an equal service level | Methods |
+| `synthetic.py` | Synthetic instances | Results on synthetic data |
+| `nyc.py` | Building complaints of New York City | Results on real data |
+| `ieee.py` | E-commerce fraud (IEEE-CIS) | Results on real data |
+| `congestion.py` | Differences of congestion between the types of cases | Results on real data |
+| `sizes.py` | Sizes of the instances and the models | Table of sizes |
+| `validity.py` | Service levels for several values of the parameters | Validity of the service levels |
+| `check_theorem.py` | Numerical check of the order of Theorem 3 | |
+
+## Use
+
+Python 3.10 or later.
+
+```bash
+python -m pip install -r requirements.txt
+cd code
+python nyc.py 8          # 8 processes
+```
+
+`synthetic.py`, `ieee.py` and `validity.py` are run in the same way. MOSEK is only needed for the function `solve_sqope` and for
+`check_theorem.py`. The searches stop after a given number of evaluations and the seeds are fixed, so the results do not depend on the speed
+of the computer. Other versions of the packages can give small differences. The results of the paper were obtained with Python 3.13,
+NumPy 2.2, pandas 3.0 and scikit-learn 1.6.
+
+A small example:
+
+```python
+import synthetic
+from methods import fit, assess
+
+train, test = synthetic.generate(1000, bursts=1, long_reviews=1)
+setting = synthetic.setting()
+policy = fit("SQOPE", train, 1.0, setting, evals=500)
+result = assess(policy, test, setting.par)
+print(policy[0].r, result["cost_per_shift"], result["P_B_ge_b"])
+```
+
+## Results
+
+Each row of the files in `results/` is a method in an instance: selected `C`, average test cost per shift (`cost`), the same cost at an equal
+service level (`cost_equal`), reviewers (`r`, `r_equal`), share of test shifts at the limit on the backlog (`limit`), and share of the
+value of the positives that is found (`value_found`).
+
+The review times, costs and limits of the fraud data are simulated or chosen by the author, as explained in the paper.
+
+## License
+
+The code is distributed under the [MIT license](LICENSE). The data of the building complaints belong to the City of New York and are
+published in NYC Open Data. The fraud data are subject to the rules of the Kaggle competition and are not included.

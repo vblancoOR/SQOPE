@@ -1,0 +1,6 @@
+numpy>=2.0
+pandas>=2.2
+scikit-learn>=1.6
+scipy>=1.13
+# only for the conic model (solve_sqope) and check_theorem.py, with a license (free for academia):
+mosek>=11.0

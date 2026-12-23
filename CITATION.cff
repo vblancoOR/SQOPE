@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use this code or data, please cite the paper."
+title: "SQOPE: Score-based Queue-aware Optimization for Prioritized Escalation"
+type: software
+license: MIT
+repository-code: "https://github.com/vblancoOR/SQOPE"
+authors:
+  - family-names: Blanco
+    given-names: Víctor
+    affiliation: "Institute of Mathematics (IMAG), Universidad de Granada"
+date-released: 2026-12-23
