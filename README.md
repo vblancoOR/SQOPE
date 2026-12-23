@@ -64,6 +64,9 @@ value of the positives that is found (`value_found`).
 
 The review times, costs and limits of the fraud data are simulated or chosen by the author, as explained in the paper.
 
+In `results/validity.csv`, `limit_test` and `limit_train` are the shares of shifts at the limit on the backlog, `independent_test` and
+`independent_train` are the same shares when the shifts are drawn at random, and `work_test` and `work_train` are the average work per shift.
+
 ## License
 
 The code is distributed under the [MIT license](LICENSE). The data of the building complaints belong to the City of New York and are
