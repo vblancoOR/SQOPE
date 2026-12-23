@@ -3,3 +3,4 @@ __pycache__/
 data/cache/
 data/train_transaction.csv*
 data/test_transaction.csv*
+*.log

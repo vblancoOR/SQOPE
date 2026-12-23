@@ -16,16 +16,17 @@ SCENARIOS = {"neither": (0, 0), "long reviews": (0, 1), "bursts": (1, 0), "both"
 COMPARED = ["SVM", "cost-sensitive SVM", "net value", "net value per hour", "congestion index", "SQOPE"]
 
 
-def generate(seed, bursts, long_reviews, T=180):
+def generate(seed, bursts, long_reviews, T=180, q=.15):
     """Regular cases, and campaigns with (or without) bursts and long reviews. Half of the shifts
-    are for training and half for test."""
+    are for training and half for test. A campaign appears in a shift with probability q, and its mean
+    size is 6/q, so q changes the bursts and not the average work."""
     g = np.random.default_rng(seed)
     rows = []
     for t in range(T):
         n = g.poisson(25)
         c = np.zeros(n)
-        if g.random() < .15:
-            c = np.r_[c, np.ones(g.poisson(40))]                       # campaign
+        if g.random() < q:
+            c = np.r_[c, np.ones(g.poisson(6 / q))]                     # campaign
         if not bursts:
             c = (g.random(g.poisson(31)) < 6 / 31).astype(float)       # same mix, no bursts
         m = len(c)

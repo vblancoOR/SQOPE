@@ -26,6 +26,7 @@ reviewers, with a limit on the probability of a large backlog.
 | `congestion.py` | Differences of congestion between the types of cases | Results on real data |
 | `sizes.py` | Sizes of the instances and the models | Table of sizes |
 | `validity.py` | Service levels for several values of the parameters | Validity of the service levels |
+| `tradeoffs.py` | Size of the team, staffing cost, number of features and bursts | Managerial trade-offs |
 | `check_theorem.py` | Numerical check of the order of Theorem 3 | |
 
 ## Use
@@ -41,7 +42,14 @@ python nyc.py 8          # 8 processes
 `synthetic.py`, `ieee.py` and `validity.py` are run in the same way. MOSEK is only needed for the function `solve_sqope` and for
 `check_theorem.py`. The searches stop after a given number of evaluations and the seeds are fixed, so the results do not depend on the speed
 of the computer. Other versions of the packages can give small differences. The results of the paper were obtained with Python 3.13,
-NumPy 2.2, pandas 3.0 and scikit-learn 1.6.
+NumPy 2.2, pandas 3.0 and scikit-learn 1.6 (`requirements-paper.txt`).
+
+The experiments of the trade-offs are the longest ones. They can be stopped and continued later:
+
+```bash
+./run_tradeoffs.sh check    # packages, data and some results of the paper
+./run_tradeoffs.sh          # all the runs
+```
 
 A small example:
 

@@ -94,12 +94,17 @@ def fit_sqope(inst, C, st, par, evals):
     """Local search on the direction of beta, from the direction of a logistic regression."""
     q = dataclasses.replace(par, C=C)
     w = LogisticRegression(C=.1, max_iter=st.logit_iter).fit(inst.X, inst.y == 1).coef_[0]
+    if par.K is not None and par.K < inst.p:                   # the K features with largest coefficients
+        top = np.argsort(-np.abs(w))[:par.K]
+        w = np.zeros(inst.p)
+        w[top] = LogisticRegression(C=.1, max_iter=st.logit_iter).fit(inst.X[:, top], inst.y == 1).coef_[0]
     starts = [w]
     if st.log_value is not None:                               # also log(probability x value)
         j, sd = st.log_value
         w2 = w.copy()
         w2[j] += sd
-        starts.append(w2)
+        if par.K is None or np.count_nonzero(w2) <= par.K:
+            starts.append(w2)
     starts = [x / np.linalg.norm(x) for x in starts]
     if len(starts) > 1:
         obj = [direction_search(inst, q, time_limit=1e9, seed=0, starts=[x], max_evals=1).info["obj"]
