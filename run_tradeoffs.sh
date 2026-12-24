@@ -40,4 +40,4 @@ AWAKE=(); command -v caffeinate >/dev/null && AWAKE=(caffeinate -i)
 cd code
 set -o pipefail
 $AWAKE "$PY" -W ignore tradeoffs.py "$N" 2>&1 | tee -a ../results/tradeoffs.log
-echo "Finished. The results are in results/: mosek_real.csv, mosek_synthetic.csv, bursts.csv and performance.csv"
+echo "Finished. The results are in results/: mosek_real.csv, mosek_synthetic.csv, bursts.csv, performance.csv and lanes.csv"

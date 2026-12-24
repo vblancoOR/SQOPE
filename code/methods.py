@@ -152,6 +152,11 @@ def assess(fitted, inst, par):
     return evaluate(pol, inst, par)
 
 
+def misses_service(e, par):
+    """Whether the backlog reaches a limit in more than 5% of the shifts (in any of the lanes)."""
+    return e["P_B_ge_b"] > .05 or (par.urgent_lane and par.b_U is not None and e["P_BU_ge_bU"] > .05)
+
+
 # ------------------------------------------------------------------ complete experiment
 def run_instance(tr, te, st, methods=METHODS):
     """C is selected with the last third of the training shifts, the method is fitted again with
@@ -170,7 +175,7 @@ def run_instance(tr, te, st, methods=METHODS):
         f = fit(method, tr, C, st)
         e = assess(f, te, st.par)
         pol, r0, q = f[0], f[0].r, e
-        while q["P_B_ge_b"] > .05:        # equal service level: add reviewers
+        while misses_service(q, st.par):  # equal service level: add reviewers
             pol.r += 1
             q = assess(f, te, st.par)
         rows.append(dict(method=method, C=C, cost=e["cost_per_shift"], cost_equal=q["cost_per_shift"],

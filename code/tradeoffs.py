@@ -1,6 +1,6 @@
 """SQOPE solved with MOSEK, started from the local search: base cases of the paper, service levels,
-managerial trade-offs (size of the team, staffing cost, number of features, bursts) and computational
-performance. The parameter C is the one selected in the base case. Rows are saved as they finish, and
+managerial trade-offs (size of the team, staffing cost, number of features, bursts), computational
+performance, and two review lanes. The parameter C is the one selected in the base case. Rows are saved as they finish, and
 the finished ones are skipped.
 
     python tradeoffs.py [processes]
@@ -13,7 +13,7 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-from methods import assess, fit, run_instance, solve_from, window     # sets one thread per process
+from methods import assess, fit, misses_service, run_instance, solve_from, window     # sets one thread per process
 import ieee
 import nyc
 import synthetic
@@ -22,7 +22,7 @@ import pandas as pd
 from sqope import Instance, solve_sqope
 
 RES = nyc.RES
-FILES = {k: os.path.join(RES, k + ".csv") for k in ("mosek_real", "mosek_synthetic", "bursts", "performance")}
+FILES = {k: os.path.join(RES, k + ".csv") for k in ("mosek_real", "mosek_synthetic", "bursts", "performance", "lanes")}
 RULES = ["net value per hour", "congestion index"]
 SECONDS = float(os.environ.get("SQOPE_SECONDS", 3600))    # time limit of MOSEK for each model, with 2 threads
 EVALS_K = 60000          # sparse scores need a longer search (also used with all the features, K = 99)
@@ -40,7 +40,7 @@ def result(pol, te, par, h):
     for k in ("start_obj", "mosek_obj", "bound", "gap", "nodes", "mosek_time"):
         out[k] = i.get(k, np.nan)
     if par.r_fixed is None:
-        while e["P_B_ge_b"] > .05:
+        while misses_service(e, par):
             p.r += 1
             e = assess(pol, te, par)
     out["r_equal"], out["cost_equal"] = p.r, e["cost_per_shift"]
@@ -117,6 +117,51 @@ def job_performance(a, seconds=SECONDS):
     except RuntimeError:                                 # no feasible solution within the time limit
         row.update(mosek_obj=np.nan, bound=np.nan, gap=np.nan, nodes=np.nan, time=time.time() - t1)
     return [row]
+
+
+def lanes_setting(st):
+    """Parameters with two lanes: the limit of the urgent lane is a quarter of the total one, and a
+    positive in the standard lane loses 20% of its value."""
+    return dataclasses.replace(st.par, urgent_lane=True, delta=.2, b_U=st.par.b / 4, alpha_U=.05)
+
+
+def fit_lanes(version, method, inst, C, st, final=True):
+    """A method with two lanes, or with one lane in which all the cases are urgent or standard."""
+    two = lanes_setting(st)
+    par = {"two lanes": two, "all standard": dataclasses.replace(two, urgent_lane=False),
+           "all urgent": dataclasses.replace(st.par, b=two.b_U, alpha=two.alpha_U, delta=0.)}[version]
+    f = fit(method, inst, C, st, par, None if final else st.evals_selection, final)
+    if version == "all urgent":
+        f[0].tau_U = f[0].tau_S
+    return f
+
+
+def job_lanes(a, seconds=SECONDS):
+    """Complete protocol with two lanes. All the versions are evaluated with the same cost and limits."""
+    data, group, k, version, method = a
+    np.random.seed(0)
+    if data == "nyc":
+        (tr, te), st = nyc.instance(str(group), k), nyc.setting()
+    else:
+        (tr, te), st = synthetic.generate(1000 + k, 1, 1), synthetic.setting()
+    st, two, cut = dataclasses.replace(st, mosek_time=seconds), lanes_setting(st), 2 * tr.T // 3
+    first, val = window(tr, 0, cut), window(tr, cut, tr.T)
+    Cs = st.grid_of(method)
+    cost = [assess(fit_lanes(version, method, first, C, st, False), val, two)["cost_per_shift"] for C in Cs]
+    C = Cs[int(np.argmin(cost))]
+    pol = fit_lanes(version, method, tr, C, st)
+    w, e = assess(pol, tr, two), assess(pol, te, two)
+    return [dict(data=data, group=group, first_day=k, version=version, method=method, C=C, seconds=seconds, N=tr.N,
+                 cost_train=w["cost_per_shift"], limit_train=w["P_B_ge_b"], limit_urgent_train=w["P_BU_ge_bU"],
+                 urgent=e["urgent"] / te.T, limit_urgent=e["P_BU_ge_bU"], value_urgent=e["value_urgent"] / e["value_total"],
+                 **result(pol, te, two, two.h))]
+
+
+def lanes_jobs():
+    instances = [("synthetic", 0, k) for k in range(40)] + [("nyc", int(b), a) for b in nyc.BOROUGHS for a in nyc.FIRST_DAYS]
+    versions = [("two lanes", "SQOPE"), ("all urgent", "SQOPE"), ("all standard", "SQOPE"),
+                *(("two lanes", m) for m in ("net value", *RULES))]
+    return [(*i, *v) for v in versions for i in instances]
 
 
 def run(ex, function, jobs, file):
@@ -213,3 +258,4 @@ if __name__ == "__main__":
         run(ex, job, missing(F["mosek_real"], columns, real), F["mosek_real"])
         run(ex, job_bursts, missing(F["bursts"], ["q", "instance"], [(q, k) for q in (.3, .15, .075) for k in range(40)]),
             F["bursts"])
+        run(ex, job_lanes, missing(F["lanes"], ["data", "group", "first_day", "version", "method"], lanes_jobs()), F["lanes"])

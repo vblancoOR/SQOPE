@@ -26,7 +26,7 @@ reviewers, with a limit on the probability of a large backlog.
 | `congestion.py` | Differences of congestion between the types of cases | Results on real data |
 | `sizes.py` | Sizes of the instances and the models | Table of sizes |
 | `validity.py` | Service levels for several values of the parameters | Validity of the service levels |
-| `tradeoffs.py` | SQOPE solved with MOSEK from the local search: base cases, service levels, trade-offs and solution times | Computational experiments |
+| `tradeoffs.py` | SQOPE solved with MOSEK from the local search: base cases, service levels, trade-offs, solution times and two review lanes | Computational experiments |
 | `check_theorem.py` | Numerical check of the order of Theorem 2 | |
 | `dependence.py` | Dependence between the shifts of the real data | Validity of the service levels |
 
