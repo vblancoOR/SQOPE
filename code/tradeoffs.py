@@ -1,38 +1,63 @@
-"""Managerial trade-offs: size of the team, staffing cost, number of features and bursts. The
-parameter C is the one selected in the base case (results/nyc_2016_2019.csv and results/ieee.csv).
-Rows are saved as they finish, and the finished ones are skipped.
+"""SQOPE solved with MOSEK, started from the local search: base cases of the paper, service levels,
+managerial trade-offs (size of the team, staffing cost, number of features, bursts) and computational
+performance. The parameter C is the one selected in the base case. Rows are saved as they finish, and
+the finished ones are skipped.
 
     python tradeoffs.py [processes]
-    python tradeoffs.py check          # repeats some results of the paper
+    python tradeoffs.py check [processes]          # license, and some results of the paper
 """
 import csv
 import dataclasses
 import os
 import sys
+import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-from methods import assess, fit, run_instance            # sets one thread per process
+from methods import assess, fit, run_instance, solve_from, window     # sets one thread per process
 import ieee
 import nyc
 import synthetic
 import numpy as np
 import pandas as pd
+from sqope import Instance, solve_sqope
 
 RES = nyc.RES
-FILES = {"real": os.path.join(RES, "tradeoffs.csv"), "bursts": os.path.join(RES, "bursts.csv")}
-COMPARED = ["net value per hour", "congestion index", "SQOPE"]
+FILES = {k: os.path.join(RES, k + ".csv") for k in ("mosek_real", "mosek_synthetic", "bursts", "performance")}
+RULES = ["net value per hour", "congestion index"]
+SECONDS, SECONDS_PERFORMANCE = 300., 600.                # time limits of MOSEK, with 2 threads
 EVALS_K = 60000          # sparse scores need a longer search (also used with all the features, K = 99)
+SIZES = [4, 6, 8, 10, 20, 30, 90]                        # training shifts in the performance experiment
 
 
-def job(a):
+def result(pol, te, par, h):
+    """Test results of a policy, also at an equal service level, and information of the solver."""
+    e = assess(pol, te, par)
+    p, i, r = pol[0], pol[0].info, pol[0].r
+    out = dict(r=r, cost=e["cost_per_shift"], loss=e["cost_per_shift"] - h * r, limit=e["P_B_ge_b"],
+               reviewed=e["reviewed"] / te.T, positives=e["positives_reviewed"] / te.T, work=e["work_mean"],
+               value_found=e["value_caught"] / e["value_total"],
+               features=np.nan if p.beta is None else np.count_nonzero(p.beta), objective=i["obj"])
+    for k in ("start_obj", "mosek_obj", "bound", "gap", "nodes", "mosek_time"):
+        out[k] = i.get(k, np.nan)
+    if par.r_fixed is None:
+        while e["P_B_ge_b"] > .05:
+            p.r += 1
+            e = assess(pol, te, par)
+    out["r_equal"], out["cost_equal"] = p.r, e["cost_per_shift"]
+    p.r = r
+    return out
+
+
+def job(a, seconds=SECONDS):
     data, group, first_day, change, level, method, C, r_base = a
     np.random.seed(0)
     if data == "nyc":
-        tr, te = nyc.instance(group, first_day)
+        tr, te = nyc.instance(str(group), first_day)
         st = nyc.setting()
     else:
-        tr, te, log_value = ieee.instance(first_day, "amount")
+        tr, te, log_value = ieee.instance(first_day, "constant" if data == "ieee-constant" else "amount")
         st = ieee.setting(log_value)
+    st = dataclasses.replace(st, mosek_time=seconds)
     par, evals = st.par, None
     if change == "team":
         par = dataclasses.replace(par, r_fixed=max(1, int(level * r_base + .5)))
@@ -40,28 +65,65 @@ def job(a):
         par = dataclasses.replace(par, h=level * par.h)
     elif change == "K":
         par, evals = dataclasses.replace(par, K=int(level)), EVALS_K
+    elif change == "rho":
+        par = dataclasses.replace(par, robust=level)
+    elif change == "alpha":
+        par = dataclasses.replace(par, alpha=level)
+    elif change == "b":
+        par = dataclasses.replace(par, b=level * par.b)
     pol = fit(method, tr, C, st, par, evals)
-    e = assess(pol, te, par)
-    beta = pol[0].beta
+    w = assess(pol, tr, par)
     return [dict(data=data, group=group, first_day=first_day, change=change, level=level, method=method, C=C,
-                 r=pol[0].r, cost=e["cost_per_shift"], loss=e["cost_per_shift"] - par.h * pol[0].r,
-                 limit=e["P_B_ge_b"], reviewed=e["reviewed"] / te.T, positives=e["positives_reviewed"] / te.T,
-                 work=e["work_mean"], features=np.nan if beta is None else np.count_nonzero(beta),
-                 objective=pol[0].info["obj"])]
+                 N=tr.N, limit_train=w["P_B_ge_b"], work_train=w["work_mean"], **result(pol, te, par, par.h))]
+
+
+def job_synthetic(a):
+    scenario, k, C = a
+    np.random.seed(0)
+    tr, te = synthetic.generate(1000 + k, *synthetic.SCENARIOS[scenario])
+    st = dataclasses.replace(synthetic.setting(), mosek_time=SECONDS)
+    pol = fit("SQOPE", tr, C, st)
+    return [dict(scenario=scenario, instance=k, method="SQOPE", C=C, N=tr.N, **result(pol, te, st.par, st.par.h))]
 
 
 def job_bursts(a):
     q, k = a
     tr, te = synthetic.generate(1000 + k, 1, 1, q=q)
     W = np.bincount(tr.t, tr.s, tr.T)                    # work of all the cases, per shift
+    st = dataclasses.replace(synthetic.setting(), mosek_time=SECONDS)
     return [dict(q=q, instance=k, work_mean=W.mean(), work_sd=W.std(), **r)
-            for r in run_instance(tr, te, synthetic.setting(), ["net value", *COMPARED])]
+            for r in run_instance(tr, te, st, ["net value", *RULES, "SQOPE"])]
+
+
+def job_performance(a, seconds=SECONDS_PERFORMANCE):
+    """Solution of the model in instances of increasing size, with and without the start."""
+    k, T, p, K, start = a
+    np.random.seed(0)
+    tr = window(synthetic.generate(1000 + k, 1, 1)[0], 0, T)
+    if p > tr.p:                                         # features without information
+        X = np.hstack([tr.X, np.random.default_rng(k).normal(size=(tr.N, p - tr.p))])
+        tr = Instance(X, tr.y, tr.v, tr.s, tr.t, tr.T, tr.w)
+    st = synthetic.setting()
+    par = dataclasses.replace(st.par, C=.1, K=K or None)
+    t0 = time.time()
+    s = fit("SQOPE", tr, .1, st, par)[0]
+    q = dataclasses.replace(par, time_limit=seconds, threads=st.mosek_threads, warm_start=False, polish=False,
+                            norm_bound=s.info["norm_bound"])
+    t1 = time.time()
+    row = dict(instance=k, T=T, p=p, K=K, start=start, N=tr.N, search_obj=s.info["obj"], search_time=t1 - t0)
+    try:
+        i = solve_sqope(tr, q, warm=s if start else None).info
+        row.update(mosek_obj=i["obj"], bound=i["bound"], gap=i["gap"], nodes=i["nodes"], time=i["wall_time"])
+    except RuntimeError:                                 # no feasible solution within the time limit
+        row.update(mosek_obj=np.nan, bound=np.nan, gap=np.nan, nodes=np.nan, time=time.time() - t1)
+    return [row]
 
 
 def run(ex, function, jobs, file):
+    print(time.strftime("%d %b %H:%M"), os.path.basename(file), len(jobs), "runs are missing", flush=True)
     with open(file, "a", newline="") as f:
         w, empty = None, f.tell() == 0
-        for k in as_completed([ex.submit(function, j) for j in jobs]):
+        for n, k in enumerate(as_completed([ex.submit(function, j) for j in jobs]), 1):
             for row in k.result():
                 if w is None:
                     w = csv.DictWriter(f, list(row))
@@ -69,60 +131,85 @@ def run(ex, function, jobs, file):
                         w.writeheader()
                 w.writerow(row)
             f.flush()
+            if n % 20 == 0 or n == len(jobs):
+                print(time.strftime("%d %b %H:%M"), f"{n} of {len(jobs)}", flush=True)
 
 
-def progress():
-    for f in FILES.values():
-        if os.path.exists(f):
-            print(os.path.basename(f), len(pd.read_csv(f)), "rows")
+def key(values):
+    return tuple(str(float(x)) if isinstance(x, (int, float, np.number)) else str(x) for x in values)
 
 
-def finished(file, columns):
-    return {tuple(map(str, r)) for r in pd.read_csv(file)[columns].values} if os.path.exists(file) else set()
+def missing(file, columns, jobs):
+    """Jobs (their first elements are the columns) that are not in the file."""
+    done = set()
+    if os.path.exists(file) and os.path.getsize(file):
+        done = {key(r) for r in pd.read_csv(file)[columns].itertuples(index=False)}
+    return [j for j in jobs if key(j[:len(columns)]) not in done]
+
+
+def base_cases():
+    """Results of the paper, with the parameter C selected for each method."""
+    base = pd.read_csv(os.path.join(RES, "nyc_2016_2019.csv")).assign(data="nyc").rename(columns={"boro": "group"})
+    if os.path.exists(os.path.join(ieee.DATA, "train_transaction.csv")):
+        ieee.prepare()
+        f = pd.read_csv(os.path.join(RES, "ieee.csv")).assign(group=0)
+        base = pd.concat([f.assign(data=f.times.map({"amount": "ieee", "constant": "ieee-constant"})), base])
+    return base
+
+
+def real_jobs():
+    base = base_cases()
+    team = base[base.method == "SQOPE"].set_index(["data", "group", "first_day"]).r
+    out = []
+    for change, levels, methods in (
+            ("base", [1.], ["SQOPE"]), ("team", [1., .5, .75, 1.25, 1.5], ["SQOPE", *RULES]),
+            ("h", [.5, 2.], ["SQOPE", *RULES]), ("rho", [0., .25, .75, .9], ["SQOPE"]),
+            ("alpha", [.01, .1], ["SQOPE"]), ("b", [.5, 2.], ["SQOPE"]), ("K", [3., 5., 10., 99.], ["SQOPE"])):
+        out += [(b.data, int(b.group), int(b.first_day), change, x, m, b.C, int(team[b.data, b.group, b.first_day]))
+                for x in levels for m in methods for b in base[base.method == m].itertuples()
+                if change == "base" or b.data != "ieee-constant"]
+    return out
+
+
+def performance_jobs():
+    out = [(k, T, 5, 0, s) for T in SIZES for s in (1, 0) for k in range(5)]
+    return out + [(k, 6, p, 0, 1) for p in (10, 20) for k in range(5)] + [(k, 6, 5, K, 1) for K in (2, 3) for k in range(5)]
 
 
 def check(processes):
-    """Repeats some results of the paper on this computer, in about one minute."""
-    nyc.prepare()
-    base = pd.read_csv(os.path.join(RES, "nyc_2016_2019.csv")).assign(data="nyc").rename(columns={"boro": "group"})
-    b = pd.concat([base[(base.first_day == 370) & base.method.isin(COMPARED[:2])],
-                   base[(base.first_day == 130) & (base.group == 5) & (base.method == "SQOPE")]])
-    if os.path.exists(os.path.join(ieee.DATA, "train_transaction.csv")):
-        ieee.prepare()
-        f = pd.read_csv(os.path.join(RES, "ieee.csv")).assign(data="ieee", group=0)
-        b = pd.concat([b, f[(f.times == "amount") & (f.first_day == 135) & f.method.isin(COMPARED)]])
-    jobs = [(x.data, str(x.group), x.first_day, "h", 1., x.method, x.C, 0) for x in b.itertuples()]
+    """The license, a small model solved to optimality, and some results of the paper."""
+    row = job_performance((0, 4, 5, 0, 0), 60.)[0]
+    print("MOSEK, small model:", {k: round(row[k], 2) for k in ("N", "mosek_obj", "bound", "search_obj", "time")})
+    good = row["gap"] < 1e-3
+    b = base_cases()
+    b = b[((b.data == "nyc") & (b.first_day == 370) & b.method.isin(RULES))
+          | ((b.data == "nyc") & (b.first_day == 130) & (b.group == 5) & (b.method == "SQOPE"))
+          | ((b.data == "ieee") & (b.first_day == 135) & b.method.isin([*RULES, "SQOPE"]))]
+    jobs = [(x.data, x.group, x.first_day, "base", 1., x.method, x.C, 0) for x in b.itertuples()]
     with ProcessPoolExecutor(processes) as ex:
-        new = [r[0]["cost"] for r in ex.map(job, jobs)]
+        new = [r[0]["cost"] for r in ex.map(job, jobs, [0.] * len(jobs))]        # only the search
     b = b.assign(here=new)[["data", "group", "first_day", "method", "cost", "here"]]
     print(b.to_string(index=False))
     gap = ((b.here - b.cost).abs() / b.cost).max()
     print(f"Largest relative difference with the paper: {gap:.1e}")
-    print("CHECK PASSED" if gap < 1e-6 else "CHECK FAILED: this computer does not give the results of the paper")
-    sys.exit(int(gap >= 1e-6))
+    good = good and gap < 1e-6
+    print("CHECK PASSED" if good else "CHECK FAILED: this computer does not give the expected results")
+    sys.exit(0 if good else 1)
 
 
 if __name__ == "__main__":
+    nyc.prepare()                                        # the caches are written before the processes start
     if sys.argv[1:2] == ["check"]:
         check(int(sys.argv[2]) if len(sys.argv) > 2 else None)
-    nyc.prepare()                                        # the cache is written once, before the processes start
-    base = pd.read_csv(os.path.join(RES, "nyc_2016_2019.csv")).assign(data="nyc").rename(columns={"boro": "group"})
-    if os.path.exists(os.path.join(ieee.DATA, "train_transaction.csv")):
-        ieee.prepare()
-        f = pd.read_csv(os.path.join(RES, "ieee.csv"))
-        base = pd.concat([f[f.times == "amount"].assign(data="ieee", group=0), base])
-    team = base[base.method == "SQOPE"].set_index(["data", "group", "first_day"]).r
-    jobs = []
-    for change, levels, methods in (("team", [1., .5, .75, 1.25, 1.5], COMPARED), ("h", [.5, 2.], COMPARED),
-                                    ("K", [3., 5., 10., 99.], ["SQOPE"])):
-        jobs += [(b.data, str(b.group), b.first_day, change, x, m, b.C, int(team[b.data, b.group, b.first_day]))
-                 for x in levels for m in methods for b in base[base.method == m].itertuples()]
-    done = finished(FILES["real"], ["data", "group", "first_day", "change", "level", "method"])
-    jobs = [j for j in jobs if tuple(map(str, j[:6])) not in done]
-    done = finished(FILES["bursts"], ["q", "instance"])
-    bursts = [(q, k) for q in (.3, .15, .075) for k in range(40) if (str(q), str(float(k))) not in done]
-    print(len(bursts), "synthetic instances and", len(jobs), "runs on real data are missing", flush=True)
+    real, F = real_jobs(), FILES
+    s = pd.read_csv(os.path.join(RES, "synthetic.csv"))
+    syn = [(x.scenario, int(x.instance), x.C) for x in s[s.method == "SQOPE"].itertuples()]
+    columns = ["data", "group", "first_day", "change", "level", "method"]
     with ProcessPoolExecutor(int(sys.argv[1]) if len(sys.argv) > 1 else None) as ex:
-        run(ex, job_bursts, bursts, FILES["bursts"])
-        run(ex, job, jobs, FILES["real"])
-    progress()
+        run(ex, job, missing(F["mosek_real"], columns, [j for j in real if j[3] == "base"]), F["mosek_real"])
+        run(ex, job_synthetic, missing(F["mosek_synthetic"], ["scenario", "instance"], syn), F["mosek_synthetic"])
+        run(ex, job, missing(F["mosek_real"], columns, real), F["mosek_real"])
+        run(ex, job_bursts, missing(F["bursts"], ["q", "instance"], [(q, k) for q in (.3, .15, .075) for k in range(40)]),
+            F["bursts"])
+        run(ex, job_performance, missing(F["performance"], ["instance", "T", "p", "K", "start"], performance_jobs()),
+            F["performance"])

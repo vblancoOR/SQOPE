@@ -20,8 +20,8 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression, PoissonRegressor
 
 from search import direction_search
-from sqope import (Instance, Params, evaluate, fit_svm, linear_scorer, shift_work,
-                   thresholds_by_enumeration)
+from sqope import (Instance, Params, evaluate, fit_svm, learning_term, linear_scorer, shift_work,
+                   solve_sqope, thresholds_by_enumeration)
 
 METHODS = ["SVM", "cost-sensitive SVM", "gradient boosting", "probability", "net value",
            "net value per hour", "congestion index", "SQOPE"]
@@ -39,6 +39,8 @@ class Setting:
                                                 "rules": [.01, .1, 1]})
     evals_selection: int = 6000           # evaluations of the search to select C
     evals_final: int = 6000               # evaluations of the search in the final fit
+    mosek_time: float = 0.                # seconds of MOSEK in the final fit (0 = only the search)
+    mosek_threads: int = 2
     log_value: Optional[tuple] = None     # (column of the log value, its standard deviation)
 
     def grid_of(self, method):
@@ -113,11 +115,28 @@ def fit_sqope(inst, C, st, par, evals):
     return direction_search(inst, q, time_limit=1e9, seed=0, starts=starts, max_evals=evals)
 
 
-def fit(method, inst, C, st, par=None, evals=None):
+def solve_from(start, inst, C, st, par):
+    """The conic model solved with MOSEK from a feasible policy. The start is kept if the solution of
+    MOSEK, with exact threshold and staffing, does not improve the objective in the training data."""
+    q = dataclasses.replace(par, C=C, norm_bound=start.info["norm_bound"], time_limit=st.mosek_time,
+                            threads=st.mosek_threads)
+    pol = solve_sqope(inst, q, warm=start)
+    info = dict(start.info, start_obj=start.info["obj"], mosek_obj=pol.info["obj"], bound=pol.info["bound"],
+                nodes=pol.info["nodes"], mosek_time=pol.info["wall_time"])
+    obj = pol.info["polished_operational_obj"] + learning_term(pol.beta, pol.beta0, inst, q)
+    if obj < start.info["obj"] - 1e-7:
+        start, info["obj"] = pol, obj
+    info["gap"] = (info["obj"] - info["bound"]) / max(abs(info["obj"]), 1e-9)
+    start.info = info
+    return start
+
+
+def fit(method, inst, C, st, par=None, evals=None, final=True):
     """Policy of a method. Returns (policy, score function or None if the policy has its own)."""
     par = par or st.par
     if method == "SQOPE":
-        return fit_sqope(inst, C, st, par, evals or st.evals_final), None
+        pol = fit_sqope(inst, C, st, par, evals or st.evals_final)
+        return (solve_from(pol, inst, C, st, par) if final and st.mosek_time > 0 else pol), None
     if "SVM" in method:
         b, b0 = fit_svm(inst, C, method.startswith("cost"))
         f = linear_scorer(b, b0)
@@ -145,7 +164,7 @@ def run_instance(tr, te, st, methods=METHODS):
         Cs = st.grid_of(method)
         C = Cs[0]
         if len(Cs) > 1:
-            cost = [assess(fit(method, first, c, st, evals=st.evals_selection), val, st.par)["cost_per_shift"]
+            cost = [assess(fit(method, first, c, st, evals=st.evals_selection, final=False), val, st.par)["cost_per_shift"]
                     for c in Cs]
             C = Cs[int(np.argmin(cost))]
         f = fit(method, tr, C, st)

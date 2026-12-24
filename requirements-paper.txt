@@ -3,3 +3,4 @@ numpy==2.2.2
 pandas==3.0.0
 scikit-learn==1.6.1
 scipy==1.15.1
+mosek==11.0.29

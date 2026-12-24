@@ -249,6 +249,6 @@ def direction_search(inst: Instance, par: Params, time_limit=20.0, seed=0, start
         else:
             stall += 1
     pol = F.policy(best[0])
-    pol.info.update(method="direction search", first_descent=f_start, iterations=it,
+    pol.info.update(norm_bound=F.Bn, method="direction search", first_descent=f_start, iterations=it,
                     evals=F.evals, wall_time=time.time() - t0)
     return pol
