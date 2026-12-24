@@ -24,7 +24,7 @@ from sqope import Instance, solve_sqope
 RES = nyc.RES
 FILES = {k: os.path.join(RES, k + ".csv") for k in ("mosek_real", "mosek_synthetic", "bursts", "performance")}
 RULES = ["net value per hour", "congestion index"]
-SECONDS, SECONDS_PERFORMANCE = 300., 600.                # time limits of MOSEK, with 2 threads
+SECONDS = float(os.environ.get("SQOPE_SECONDS", 3600))    # time limit of MOSEK for each model, with 2 threads
 EVALS_K = 60000          # sparse scores need a longer search (also used with all the features, K = 99)
 SIZES = [4, 6, 8, 10, 20, 30, 90]                        # training shifts in the performance experiment
 
@@ -74,7 +74,7 @@ def job(a, seconds=SECONDS):
     pol = fit(method, tr, C, st, par, evals)
     w = assess(pol, tr, par)
     return [dict(data=data, group=group, first_day=first_day, change=change, level=level, method=method, C=C,
-                 N=tr.N, limit_train=w["P_B_ge_b"], work_train=w["work_mean"], **result(pol, te, par, par.h))]
+                 seconds=seconds, N=tr.N, limit_train=w["P_B_ge_b"], work_train=w["work_mean"], **result(pol, te, par, par.h))]
 
 
 def job_synthetic(a):
@@ -83,7 +83,7 @@ def job_synthetic(a):
     tr, te = synthetic.generate(1000 + k, *synthetic.SCENARIOS[scenario])
     st = dataclasses.replace(synthetic.setting(), mosek_time=SECONDS)
     pol = fit("SQOPE", tr, C, st)
-    return [dict(scenario=scenario, instance=k, method="SQOPE", C=C, N=tr.N, **result(pol, te, st.par, st.par.h))]
+    return [dict(scenario=scenario, instance=k, method="SQOPE", C=C, seconds=SECONDS, N=tr.N, **result(pol, te, st.par, st.par.h))]
 
 
 def job_bursts(a):
@@ -91,11 +91,11 @@ def job_bursts(a):
     tr, te = synthetic.generate(1000 + k, 1, 1, q=q)
     W = np.bincount(tr.t, tr.s, tr.T)                    # work of all the cases, per shift
     st = dataclasses.replace(synthetic.setting(), mosek_time=SECONDS)
-    return [dict(q=q, instance=k, work_mean=W.mean(), work_sd=W.std(), **r)
+    return [dict(q=q, instance=k, seconds=SECONDS, work_mean=W.mean(), work_sd=W.std(), **r)
             for r in run_instance(tr, te, st, ["net value", *RULES, "SQOPE"])]
 
 
-def job_performance(a, seconds=SECONDS_PERFORMANCE):
+def job_performance(a, seconds=SECONDS):
     """Solution of the model in instances of increasing size, with and without the start."""
     k, T, p, K, start = a
     np.random.seed(0)
@@ -110,7 +110,7 @@ def job_performance(a, seconds=SECONDS_PERFORMANCE):
     q = dataclasses.replace(par, time_limit=seconds, threads=st.mosek_threads, warm_start=False, polish=False,
                             norm_bound=s.info["norm_bound"])
     t1 = time.time()
-    row = dict(instance=k, T=T, p=p, K=K, start=start, N=tr.N, search_obj=s.info["obj"], search_time=t1 - t0)
+    row = dict(instance=k, T=T, p=p, K=K, start=start, seconds=seconds, N=tr.N, search_obj=s.info["obj"], search_time=t1 - t0)
     try:
         i = solve_sqope(tr, q, warm=s if start else None).info
         row.update(mosek_obj=i["obj"], bound=i["bound"], gap=i["gap"], nodes=i["nodes"], time=i["wall_time"])
@@ -140,10 +140,10 @@ def key(values):
 
 
 def missing(file, columns, jobs):
-    """Jobs (their first elements are the columns) that are not in the file."""
+    """Jobs (their first elements are the columns) that are not in the file with this time limit."""
     done = set()
     if os.path.exists(file) and os.path.getsize(file):
-        done = {key(r) for r in pd.read_csv(file)[columns].itertuples(index=False)}
+        done = {key(r) for r in pd.read_csv(file).query("seconds == @SECONDS")[columns].itertuples(index=False)}
     return [j for j in jobs if key(j[:len(columns)]) not in done]
 
 
@@ -208,8 +208,8 @@ if __name__ == "__main__":
     with ProcessPoolExecutor(int(sys.argv[1]) if len(sys.argv) > 1 else None) as ex:
         run(ex, job, missing(F["mosek_real"], columns, [j for j in real if j[3] == "base"]), F["mosek_real"])
         run(ex, job_synthetic, missing(F["mosek_synthetic"], ["scenario", "instance"], syn), F["mosek_synthetic"])
+        run(ex, job_performance, missing(F["performance"], ["instance", "T", "p", "K", "start"], performance_jobs()),
+            F["performance"])
         run(ex, job, missing(F["mosek_real"], columns, real), F["mosek_real"])
         run(ex, job_bursts, missing(F["bursts"], ["q", "instance"], [(q, k) for q in (.3, .15, .075) for k in range(40)]),
             F["bursts"])
-        run(ex, job_performance, missing(F["performance"], ["instance", "T", "p", "K", "start"], performance_jobs()),
-            F["performance"])

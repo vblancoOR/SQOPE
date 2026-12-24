@@ -3,6 +3,7 @@
 #   ./run_tradeoffs.sh check         packages, data, and some results of the paper (a few minutes the first time)
 #   ./run_tradeoffs.sh               all the runs, with one process for every two performance cores
 #   ./run_tradeoffs.sh 8             the same with 8 processes
+#   SQOPE_SECONDS=300 ./run_tradeoffs.sh     another time limit of MOSEK for each model (3600 by default)
 #   ./run_tradeoffs.sh --without-fraud [8]   only the public data
 cd "${0:A:h}"
 set -e
@@ -34,7 +35,7 @@ if [[ "$1" == "check" ]]; then
   cd code; exec "$PY" -W ignore tradeoffs.py check "$N"
 fi
 N=${1:-$(( N > 1 ? N / 2 : 1 ))}                  # MOSEK uses two threads per process
-echo "Running with $N processes"
+echo "Running with $N processes and a limit of ${SQOPE_SECONDS:-3600} seconds for each model"
 AWAKE=(); command -v caffeinate >/dev/null && AWAKE=(caffeinate -i)
 cd code
 set -o pipefail
