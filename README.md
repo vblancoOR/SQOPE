@@ -27,7 +27,8 @@ reviewers, with a limit on the probability of a large backlog.
 | `sizes.py` | Sizes of the instances and the models | Table of sizes |
 | `validity.py` | Service levels for several values of the parameters | Validity of the service levels |
 | `tradeoffs.py` | SQOPE solved with MOSEK from the local search: base cases, service levels, trade-offs and solution times | Computational experiments |
-| `check_theorem.py` | Numerical check of the order of Theorem 3 | |
+| `check_theorem.py` | Numerical check of the order of Theorem 2 | |
+| `dependence.py` | Dependence between the shifts of the real data | Validity of the service levels |
 
 ## Use
 
@@ -41,6 +42,7 @@ python nyc.py 8          # 8 processes
 
 `synthetic.py`, `ieee.py` and `validity.py` are run in the same way. MOSEK is only needed for `tradeoffs.py` and
 `check_theorem.py`. The searches stop after a given number of evaluations and the seeds are fixed, so the results do not depend on the speed
+| `dependence.py` | Dependence between the shifts of the real data | Validity of the service levels |
 of the computer. Other versions of the packages can give small differences. The results of the paper were obtained with Python 3.13,
 NumPy 2.2, pandas 3.0 and scikit-learn 1.6 (`requirements-paper.txt`).
 

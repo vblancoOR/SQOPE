@@ -1,4 +1,4 @@
-"""Numerical check of Theorem 3 on 200 random problems with a finite set of types of cases and a
+"""Numerical check of Theorem 2 on 200 random problems with a finite set of types of cases and a
 given number of reviewers. The optimal policies are computed with MOSEK, and they have to review
 the types in decreasing order of net value divided by congestion."""
 import numpy as np
@@ -40,4 +40,4 @@ if __name__ == "__main__":
         lo = index[yes].min() if yes.any() else np.inf
         hi = index[no].max() if no.any() else -np.inf
         violations += max(0, hi - lo) > 1e-4 * max(abs(hi), 1e-9)
-    print("violations of the order of Theorem 3:", violations, "of 200")
+    print("violations of the order of Theorem 2:", violations, "of 200")
