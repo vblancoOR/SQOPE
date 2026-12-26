@@ -1,5 +1,5 @@
 """Diagnosis with the historical data: ratio between the largest and the smallest average weight of
-the types of cases (Theorem 2), for a policy that reviews 60% of the work of every shift."""
+the types of cases (Theorem 3), for a policy that reviews 60% of the work of every shift."""
 import os
 
 from methods import Setting                              # sets one thread per process
