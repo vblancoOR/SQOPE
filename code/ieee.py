@@ -11,7 +11,7 @@ import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
 
-from methods import METHODS, Setting, run_instance, summary      # sets one thread per process
+from methods import METHODS, Setting, review_factor, run_instance, summary      # sets one thread per process
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
@@ -73,7 +73,7 @@ def instance(first_day, times="amount", L=30, L_test=15):
     g = np.random.default_rng(7)
     if times == "amount":                                # 3 minutes + a term that grows with the amount
         x = np.log1p(v / np.median(v))
-        s = .05 + .2 * x * g.lognormal(-.125, .5, len(v)) / x.mean()
+        s = .05 + .2 * x * review_factor(g, len(v)) / x.mean()
     else:
         s = np.full(len(v), .25)
     t = (d.sec // 28800).values

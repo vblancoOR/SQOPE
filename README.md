@@ -42,7 +42,6 @@ python nyc.py 8          # 8 processes
 
 `synthetic.py`, `ieee.py` and `validity.py` are run in the same way. MOSEK is only needed for `tradeoffs.py` and
 `check_theorem.py`. The searches stop after a given number of evaluations and the seeds are fixed, so the results do not depend on the speed
-| `dependence.py` | Dependence between the shifts of the real data | Validity of the service levels |
 of the computer. Other versions of the packages can give small differences. The results of the paper were obtained with Python 3.13,
 NumPy 2.2, pandas 3.0 and scikit-learn 1.6 (`requirements-paper.txt`).
 

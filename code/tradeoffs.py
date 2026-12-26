@@ -6,14 +6,14 @@ the finished ones are skipped.
     python tradeoffs.py [processes]
     python tradeoffs.py check [processes]          # license, and some results of the paper
 """
-import csv
 import dataclasses
 import os
+import shutil
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-from methods import assess, fit, misses_service, run_instance, solve_from, window     # sets one thread per process
+from methods import assess, fit, misses_service, run_instance, save, solve_from, window     # sets one thread per process
 import ieee
 import nyc
 import synthetic
@@ -166,18 +166,34 @@ def lanes_jobs():
 
 def run(ex, function, jobs, file):
     print(time.strftime("%d %b %H:%M"), os.path.basename(file), len(jobs), "runs are missing", flush=True)
-    with open(file, "a", newline="") as f:
-        w, empty = None, f.tell() == 0
-        for n, k in enumerate(as_completed([ex.submit(function, j) for j in jobs]), 1):
-            for row in k.result():
-                if w is None:
-                    w = csv.DictWriter(f, list(row))
-                    if empty:
-                        w.writeheader()
-                w.writerow(row)
-            f.flush()
-            if n % 20 == 0 or n == len(jobs):
-                print(time.strftime("%d %b %H:%M"), f"{n} of {len(jobs)}", flush=True)
+    for n, k in enumerate(as_completed([ex.submit(function, j) for j in jobs]), 1):
+        save(file, k.result())
+        if n % 20 == 0 or n == len(jobs):
+            print(time.strftime("%d %b %H:%M"), f"{n} of {len(jobs)}", flush=True)
+
+
+def discard_unbounded():
+    """Remove (once, with a copy in results/unbounded) the rows computed before the review times were bounded.
+    The building data and the fraud data with constant times did not change."""
+    old = os.path.join(RES, "unbounded")
+    if os.path.exists(old):
+        return
+    os.makedirs(old + ".tmp", exist_ok=True)
+    for k, file in FILES.items():
+        copy = os.path.join(old + ".tmp", k + ".csv")
+        if os.path.exists(file) and not os.path.exists(copy):
+            shutil.copy(file, copy + ".part")
+            os.replace(copy + ".part", copy)
+        if os.path.exists(copy) and os.path.getsize(copy):
+            d = pd.read_csv(copy)
+            keep = d[d.data.isin(["nyc", "ieee-constant"])] if "data" in d else d[:0]
+            print(k, len(keep), "of", len(d), "rows are kept", flush=True)
+            if len(keep):
+                keep.to_csv(file + ".tmp", index=False)
+                os.replace(file + ".tmp", file)
+            elif os.path.exists(file):
+                os.remove(file)
+    os.replace(old + ".tmp", old)
 
 
 def key(values):
@@ -246,6 +262,7 @@ if __name__ == "__main__":
     nyc.prepare()                                        # the caches are written before the processes start
     if sys.argv[1:2] == ["check"]:
         check(int(sys.argv[2]) if len(sys.argv) > 2 else None)
+    discard_unbounded()
     real, F = real_jobs(), FILES
     s = pd.read_csv(os.path.join(RES, "synthetic.csv"))
     syn = [(x.scenario, int(x.instance), x.C) for x in s[s.method == "SQOPE"].itertuples()]

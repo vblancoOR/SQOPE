@@ -11,6 +11,7 @@ import os
 for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ.setdefault(_k, "1")        # one thread per process: the experiments run in parallel
 
+import csv
 import dataclasses
 from dataclasses import dataclass, field
 from typing import Optional
@@ -49,10 +50,26 @@ class Setting:
         return self.grid["SVM" if "SVM" in method else "SQOPE" if method == "SQOPE" else "rules"]
 
 
+def save(file, rows):
+    """Add rows to a file. It is only open while they are written, since a synchronized folder may
+    replace a file that is open for a long time."""
+    with open(file, "a", newline="") as f:
+        w = csv.DictWriter(f, list(rows[0]))
+        if f.tell() == 0:
+            w.writeheader()
+        w.writerows(rows)
+
+
 def window(inst, a, b):
     """The shifts a, ..., b-1 of an instance."""
     m = (inst.t >= a) & (inst.t < b)
     return Instance(inst.X[m], inst.y[m], inst.v[m], inst.s[m], inst.t[m] - a, b - a)
+
+
+def review_factor(g, n):
+    """Random factor of the simulated review times: lognormal with mean one, truncated at 3, so that the
+    review times are bounded (condition of the convergence theorem)."""
+    return np.minimum(g.lognormal(-.125, .5, n), 3.)
 
 
 # ------------------------------------------------------------------ scores and policies

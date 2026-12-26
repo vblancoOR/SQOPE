@@ -6,7 +6,7 @@ import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
 
-from methods import Setting, run_instance, summary      # sets one thread per process
+from methods import Setting, review_factor, run_instance, summary      # sets one thread per process
 import numpy as np
 import pandas as pd
 from sqope import Instance, Params
@@ -36,7 +36,7 @@ def generate(seed, bursts, long_reviews, T=180, q=.15):
         X[:, 1] += .8 * y
         X[:, 2] += 3 * c                                               # reveals the campaign
         log_v = g.normal(4 + .8 * y, 1.)
-        s = g.lognormal(-.125, .5, m) * .6 * (1 + 2 * c * long_reviews)
+        s = review_factor(g, m) * .6 * (1 + 2 * c * long_reviews)
         rows += [(t, y[i], np.exp(log_v[i]), s[i], *X[i], log_v[i]) for i in range(m)]
     A = np.array(rows)
     t = A[:, 0].astype(int)

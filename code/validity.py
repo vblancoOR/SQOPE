@@ -4,13 +4,12 @@ and results/ieee.csv). Rows are saved as they finish, and the finished ones are 
 
     python validity.py [processes]
 """
-import csv
 import dataclasses
 import os
 import sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-from methods import fit                                  # sets one thread per process
+from methods import fit, save                               # sets one thread per process
 import ieee
 import nyc
 import numpy as np
@@ -65,15 +64,8 @@ if __name__ == "__main__":
     jobs = [(r.data, str(r.group), r.first_day, c, r.method, r.C) for c in CONFIGS for m in COMPARED
             for r in base[base.method == m].itertuples()]
     jobs = [j for j in jobs if (j[0], j[1], str(j[2]), *(str(float(x)) for x in j[3]), j[4]) not in done]
-    with ProcessPoolExecutor(int(sys.argv[1]) if len(sys.argv) > 1 else None) as ex, open(FILE, "a", newline="") as f:
-        w = None
+    with ProcessPoolExecutor(int(sys.argv[1]) if len(sys.argv) > 1 else None) as ex:
         for k in as_completed([ex.submit(job, j) for j in jobs]):
-            row = k.result()
-            if w is None:
-                w = csv.DictWriter(f, list(row))
-                if not done:
-                    w.writeheader()
-            w.writerow(row)
-            f.flush()
+            save(FILE, [k.result()])
     d = pd.read_csv(FILE)
     print(d.groupby(["data", "method", "rho", "alpha", "b_factor"])[["limit_test", "limit_train", "cost", "r"]].mean().round(3).to_string())
