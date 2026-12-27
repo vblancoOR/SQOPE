@@ -20,6 +20,7 @@ import numpy as np
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression, PoissonRegressor
 
+from gradient import WIDTHS, fit_gradient
 from search import direction_search
 from sqope import (Instance, Params, evaluate, fit_svm, learning_term, linear_scorer, shift_work,
                    solve_sqope, thresholds_by_enumeration)
@@ -47,6 +48,8 @@ class Setting:
     def grid_of(self, method):
         if method == "gradient boosting":
             return [None]
+        if method == "gradient training":
+            return [(C, sigma) for C in self.grid["SQOPE"] for sigma in WIDTHS]
         return self.grid["SVM" if "SVM" in method else "SQOPE" if method == "SQOPE" else "rules"]
 
 
@@ -109,9 +112,8 @@ def fit_rule(method, inst, C, st, par):
     return pol, lambda d: score(d, den)
 
 
-def fit_sqope(inst, C, st, par, evals):
-    """Local search on the direction of beta, from the direction of a logistic regression."""
-    q = dataclasses.replace(par, C=C)
+def starting_points(inst, st, par):
+    """Directions of a logistic regression, and of the logarithm of probability x value."""
     w = LogisticRegression(C=.1, max_iter=st.logit_iter).fit(inst.X, inst.y == 1).coef_[0]
     if par.K is not None and par.K < inst.p:                   # the K features with largest coefficients
         top = np.argsort(-np.abs(w))[:par.K]
@@ -124,7 +126,13 @@ def fit_sqope(inst, C, st, par, evals):
         w2[j] += sd
         if par.K is None or np.count_nonzero(w2) <= par.K:
             starts.append(w2)
-    starts = [x / np.linalg.norm(x) for x in starts]
+    return [x / np.linalg.norm(x) for x in starts]
+
+
+def fit_sqope(inst, C, st, par, evals):
+    """Local search on the direction of beta, from the direction of a logistic regression."""
+    q = dataclasses.replace(par, C=C)
+    starts = starting_points(inst, st, par)
     if len(starts) > 1:
         obj = [direction_search(inst, q, time_limit=1e9, seed=0, starts=[x], max_evals=1).info["obj"]
                for x in starts]
@@ -154,6 +162,8 @@ def fit(method, inst, C, st, par=None, evals=None, final=True):
     if method == "SQOPE":
         pol = fit_sqope(inst, C, st, par, evals or st.evals_final)
         return (solve_from(pol, inst, C, st, par) if final and st.mosek_time > 0 else pol), None
+    if method == "gradient training":
+        return fit_gradient(inst, *C, par, starting_points(inst, st, par)), None
     if "SVM" in method:
         b, b0 = fit_svm(inst, C, method.startswith("cost"))
         f = linear_scorer(b, b0)

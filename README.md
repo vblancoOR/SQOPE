@@ -20,6 +20,7 @@ reviewers, with a limit on the probability of a large backlog.
 | `sqope.py` | Mixed-integer exponential-cone model (MOSEK), exact thresholds and staffing for a given score, evaluation of a policy | Model |
 | `search.py` | Local search on the direction of the score | Policies of SQOPE |
 | `methods.py` | SQOPE and the benchmark methods, selection of `C`, cost at an equal service level | Methods |
+| `gradient.py` | Benchmark: the linear score trained with gradients on a smoothed objective | |
 | `synthetic.py` | Synthetic instances | Results on synthetic data |
 | `nyc.py` | Building complaints of New York City | Results on real data |
 | `ieee.py` | E-commerce fraud (IEEE-CIS) | Results on real data |
