@@ -20,6 +20,7 @@ reviewers, with a limit on the probability of a large backlog.
 | `sqope.py` | Mixed-integer exponential-cone model (MOSEK), exact thresholds and staffing for a given score, evaluation of a policy | Model |
 | `search.py` | Local search on the direction of the score | Policies of SQOPE |
 | `methods.py` | SQOPE and the benchmark methods, selection of `C`, cost at an equal service level | Methods |
+| `branchcut.py` | Exact branch and cut with separability, capacity and learning inequalities (Gurobi, one lane) | Solution of the model |
 | `cones.py`, `cones.c` | Branch and bound on the direction of the score (few features, one lane) | |
 | `gradient.py` | Benchmark: the linear score trained with gradients on a smoothed objective | |
 | `synthetic.py` | Synthetic instances | Results on synthetic data |
@@ -52,6 +53,14 @@ The experiments with MOSEK are the longest ones (they need a license, free for a
 ```bash
 ./run_tradeoffs.sh check    # packages, data and some results of the paper
 ./run_tradeoffs.sh          # all the runs
+```
+
+The branch and cut needs Gurobi, also with a license that is free for academia:
+
+```bash
+cd code
+python branchcut.py          # check against enumeration in small instances
+python branchcut.py run      # results/branchcut.csv, comparison with MOSEK (about one hour)
 ```
 
 A small example:
