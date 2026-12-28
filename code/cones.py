@@ -6,6 +6,7 @@ cones.c is compiled the first time (it needs a C compiler).
 
     python cones.py [test]      check against the enumeration of all the orders in small instances
     python cones.py run         results/cones.csv
+    python cones.py mosek       results/cones_mosek.csv, comparison with MOSEK with two features
 """
 import ctypes as ct
 import dataclasses
@@ -94,6 +95,30 @@ def run():
             for x in ex.map(one,jobs): rows.append(x); pd.DataFrame(rows).to_csv(R+"cones.csv",index=False)
 
 
+def one_mosek(a):
+    """two features, the same start, time limit and threads for MOSEK and for the cones"""
+    import ieee, nyc
+    from sqope import solve_sqope
+    data,k,C,tl=a
+    if data=="nyc": tr,te=nyc.instance(*k);st=nyc.setting()
+    else: tr,te,lv=ieee.instance(k,"amount");st=ieee.setting(lv)
+    q=dataclasses.replace(st.par,C=C,K=2); np.random.seed(0); h=M.fit_sqope(tr,C,st,q,1500)
+    r=BB(tr,q).solve(h.info["obj"],5e-3,tl,K=2,thr=2)
+    p=solve_sqope(tr,dataclasses.replace(q,norm_bound=h.info["norm_bound"],time_limit=tl,threads=2),warm=h)
+    o=min(h.info["obj"],p.info["obj"])
+    return dict(data=data,k=str(k),N=tr.N,C=C,limit=tl,start=h.info["obj"],obj=r["ub"],gap=100*r["gap"],time=r["time"],
+        mosek_obj=o,mosek_bound=p.info["bound"],mosek_gap=100*(1-p.info["bound"]/o),mosek_nodes=p.info["nodes"],mosek_time=p.info["wall_time"])
+
+
+def mosek(tl=300.):
+    import pandas as pd
+    from concurrent.futures import ProcessPoolExecutor
+    R=os.path.join(HERE,'..','results',''); c=pd.read_csv(R+"cones.csv"); c=c[(c.K==3)]
+    J=[(r.data,eval(r.k),float(r.C),tl) for r in c.itertuples()]; rows=[]
+    with ProcessPoolExecutor(2) as ex:
+        for x in ex.map(one_mosek,J): rows.append(x); pd.DataFrame(rows).to_csv(R+"cones_mosek.csv",index=False)
+
+
 def test():
     import synthetic
     q = dataclasses.replace(synthetic.setting().par, C=1.)
@@ -106,4 +131,4 @@ def test():
 
 
 if __name__ == "__main__":
-    run() if sys.argv[1:] == ["run"] else test()
+    {"run": run, "mosek": mosek}.get(sys.argv[1] if len(sys.argv) > 1 else "", test)()
