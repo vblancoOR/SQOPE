@@ -177,11 +177,14 @@ def default_norm_bound(inst: Instance, par: Params):
 
 # ----------------------------------------------------------------------------- model
 def solve_sqope(inst: Instance, par: Params, fixed_scores: Optional[np.ndarray] = None,
-                scorer: Optional[Callable] = None, warm: Optional[Policy] = None) -> Policy:
+                scorer: Optional[Callable] = None, warm: Optional[Policy] = None,
+                cuts=()) -> Policy:
     """Solve the SQOPE model (linear score) on inst.
 
     If fixed_scores is given (with the scorer that produced them), the score is not learned:
     only the thresholds and the staffing are optimized (benchmarks B2-B4, "score, then queue").
+    cuts: separability inequalities (S, D, J), sum_S (1 - z) + sum_D z + sum_J u >= 1, where the
+    elements of S and D are i for z_i and N + i for zU_i.
     """
     if mf is None:
         raise ImportError('solve_sqope needs MOSEK (python -m pip install mosek, with a license)')
@@ -268,6 +271,17 @@ def solve_sqope(inst: Instance, par: Params, fixed_scores: Optional[np.ndarray] 
             M.constraint("norm", Expr.vstack(q, Expr.constTerm(1, 1.0), beta),
                          Domain.inRotatedQCone())
             obj_terms += [Expr.sum(q), Expr.mul(par.C, Expr.sum(xi))]
+
+        # ---- separability inequalities (optional, they strengthen the relaxation)
+        if learn and len(cuts):
+            sparse = par.K is not None and par.K < p
+            ri, ci, va = [], [], []
+            for k, (S, D, J) in enumerate(cuts):
+                idx = [*S, *D, *(2 * N + j for j in J)]
+                ri += [k] * len(idx); ci += [int(i) for i in idx]; va += [-1.0] * len(S) + [1.0] * (len(D) + len(J))
+            x = Expr.vstack([z.asExpr(), zU.asExpr()] + ([u.asExpr()] if sparse else []))
+            G = Matrix.sparse(len(cuts), 2 * N + (p if sparse else 0), ri, ci, va)
+            M.constraint("separability", Expr.mul(G, x), Domain.greaterThan([1.0 - len(S) for S, _, _ in cuts]))
 
         # ---- work per shift
         rows, cols, vals = inst.work_matrix()

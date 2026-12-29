@@ -20,7 +20,9 @@ reviewers, with a limit on the probability of a large backlog.
 | `sqope.py` | Mixed-integer exponential-cone model (MOSEK), exact thresholds and staffing for a given score, evaluation of a policy | Model |
 | `search.py` | Local search on the direction of the score | Policies of SQOPE |
 | `methods.py` | SQOPE and the benchmark methods, selection of `C`, cost at an equal service level | Methods |
-| `branchcut.py` | Exact branch and cut with separability, capacity and learning inequalities (Gurobi, one lane) | Solution of the model |
+| `branchcut.py` | Exact branch and cut with separability, capacity and learning inequalities (Gurobi, one or two lanes) | Solution of the model |
+| `bigm.py` | The big-M model in Gurobi, with linearized cones | Solution of the model |
+| `compare.py`, `compare_tables.py` | Computational comparison of the approaches, and its tables | Solution of the model |
 | `cones.py`, `cones.c` | Branch and bound on the direction of the score (few features, one lane) | |
 | `gradient.py` | Benchmark: the linear score trained with gradients on a smoothed objective | |
 | `synthetic.py` | Synthetic instances | Results on synthetic data |
@@ -55,13 +57,19 @@ The experiments with MOSEK are the longest ones (they need a license, free for a
 ./run_tradeoffs.sh          # all the runs
 ```
 
-The branch and cut needs Gurobi, also with a license that is free for academia:
+The computational comparison of the approaches (branch and cut, MOSEK, MOSEK with our inequalities, the big-M model in Gurobi, and the
+branch and bound for few features) needs MOSEK, Gurobi and a C compiler. The license of Gurobi is also free for academia: it is obtained in
+its web page for each computer, and it is installed with the command `grbgetkey`.
 
 ```bash
-cd code
-python branchcut.py          # check against enumeration in small instances
-python branchcut.py run      # results/branchcut.csv, comparison with MOSEK (about two hours)
+./run_compare.sh check       # packages, licenses, and small instances where all the approaches must agree
+./run_compare.sh             # results/compare.csv, 705 runs of at most one hour with two threads (days)
+./run_compare.sh tables      # tables and figure in LaTeX, also with part of the runs
 ```
+
+The runs are ordered in five blocks with one instance of each dataset, so the results are balanced if they are stopped before the end.
+Nothing else should run on the computer at the same time. `python branchcut.py` checks the branch and cut against the enumeration of all
+the orders of the cases in small instances. `results/branchcut.csv` has the first comparison with MOSEK, with shorter time limits.
 
 A small example:
 

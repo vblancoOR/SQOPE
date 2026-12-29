@@ -6,10 +6,12 @@ The coefficients of the score and the big-M constraints are not in the master pr
     capacity cuts       kappa r >= Lambda(W') + sum_t p_t (W_t - W'_t),
     optimality cuts     for the learning term, from the routing constraints that are active for the best score.
 Gurobi manages the tree. The cuts are separated here, in the root and in the nodes.
+With two lanes, the decisions are a vector with the reviewed cases first and the urgent cases after them.
+A conflict can use both lanes, with the same weight on both sides of each lane.
 
-    python branchcut.py             check against enumeration in small instances with two features
-    python branchcut.py test groups the same check with the separation in groups
-    python branchcut.py run         results/branchcut.csv, comparison with the conic model in MOSEK
+    python branchcut.py             check against enumeration in small instances with two features, with one and two
+                                    lanes, and with and without the separation in groups
+The comparison with the other approaches is in compare.py.
 """
 import dataclasses
 import os
@@ -41,17 +43,39 @@ def capacity(W, theta, rho):
     return W.max() + np.log(e.sum()) / theta, e / e.sum()
 
 
-class Separator:
-    """min sum (1-z_i) p_i + sum z_i d_i + sum u_j |m_j|, with p, d in the simplex and X'p - X'd = m."""
+def certificate(X, x, y, L, tol, sparse):
+    """Conflict (S, D, J) of the weights x, y of the cases in the L lanes (rows of X), or None if they do not prove it."""
+    x, y = np.where(x > 1e-8, x, 0.), np.where(y > 1e-8, y, 0.)
+    n = len(x) // L
+    for l in range(L):                                  # equal weights on both sides of each lane, with total sum one
+        k = slice(l * n, (l + 1) * n)
+        a, b = x[k].sum(), y[k].sum()
+        if min(a, b) <= 1e-8:
+            x[k] = y[k] = 0.
+        else:
+            y[k] *= a / b
+    if x.sum() <= 1e-8:
+        return None
+    S, D = np.flatnonzero(x), np.flatnonzero(y)
+    r = np.abs(X[S].T @ x[S] - X[D].T @ y[D]) / x.sum()
+    J = np.flatnonzero(r > tol / (2 * len(r))) if sparse else np.zeros(0, int)
+    return (S, D, J) if np.delete(r, J).sum() < tol else None
 
-    def __init__(s, X, sparse, tol):
-        s.X, s.sparse, s.tol = X, sparse, tol
+
+class Separator:
+    """min sum (1-z_i) p_i + sum z_i d_i + sum u_j |m_j|, with X'p - X'd = m, sum p = 1 and the same sum of p and d in
+    each lane. X has the rows of the cases once for each of the L lanes."""
+
+    def __init__(s, X, L, sparse, tol):
+        s.X, s.L, s.sparse, s.tol = X, L, sparse, tol
         n, k = X.shape
         s.m = gp.Model(env=environment())
         s.m.Params.Method = 0
         s.p, s.d = s.m.addMVar(n), s.m.addMVar(n)
         s.m.addConstr(s.p.sum() == 1)
-        s.m.addConstr(s.d.sum() == 1)
+        for l in range(L):
+            j = slice(l * n // L, (l + 1) * n // L)
+            s.m.addConstr(s.p[j].sum() == s.d[j].sum())
         if sparse:
             s.a, s.b = s.m.addMVar(k), s.m.addMVar(k)
             s.eq = s.m.addConstr(X.T @ s.p - X.T @ s.d - s.a + s.b == 0)
@@ -59,14 +83,18 @@ class Separator:
             s.eq = s.m.addConstr(X.T @ s.p - X.T @ s.d == 0)
         s.last = None
 
-    def cut(s, z, u=None, pert=0., force=None):
-        """(S, D, J), its violation, and the direction of the dual solution. force = (side, case, weight)."""
+    def cut(s, z, u=None, pert=0., force=None, lane=None):
+        """(S, D, J), its violation, and the direction of the dual solution. force = (side, case, weight).
+        lane: use only this lane (None = all together)."""
         s.p.Obj, s.d.Obj = 1 - z + pert, z + pert
         if s.sparse:
             s.a.Obj = s.b.Obj = u + 1e-6
         if s.last is not None:
             s.last.LB = 0.
             s.last = None
+        if s.L > 1:
+            ub = np.ones(len(z)) if lane is None else (np.arange(len(z)) // (len(z) // s.L) == lane) * 1.
+            s.p.UB = s.d.UB = ub
         if force:
             s.last = (s.p, s.d)[force[0]][int(force[1])]
             s.last.LB = force[2]
@@ -74,38 +102,40 @@ class Separator:
         if s.m.Status != GRB.OPTIMAL:
             return None
         p, d = s.p.X, s.d.X
-        S, D = np.flatnonzero(p > 1e-8), np.flatnonzero(d > 1e-8)
-        both = np.intersect1d(S, D)
-        if len(both):                                   # the same case cannot be on both sides
+        if ((p > 1e-8) & (d > 1e-8)).any():             # the same case cannot be on both sides
             return None
-        r = np.abs(s.X[S].T @ (p[S] / p[S].sum()) - s.X[D].T @ (d[D] / d[D].sum()))
-        J = np.flatnonzero(r > s.tol / (2 * len(r))) if s.sparse else np.zeros(0, int)
-        if np.delete(r, J).sum() >= s.tol:              # numerical check of the certificate
+        c = certificate(s.X, p, d, s.L, s.tol, s.sparse)
+        if c is None:                                   # numerical check of the certificate
             return None
+        S, D, J = c
         v = 1 - (1 - z[S]).sum() - z[D].sum() - (u[J].sum() if len(J) else 0.)
         return (tuple(S), tuple(D), tuple(J)), v, -s.eq.Pi
 
 
 class BranchCut:
     def __init__(s, I, q, threads=2, lps=32, seed=0, size=8):
-        """I: instance, q: parameters (single lane), threads: for Gurobi and for the separation."""
-        assert not q.urgent_lane
+        """I: instance, q: parameters (one or two lanes), threads: for Gurobi and for the separation."""
         s.I, s.q, s.threads, s.lps, s.rng = I, q, threads, lps, np.random.default_rng(seed)
         s.ex = DirectionOracle(I, q)
         X = I.X.round(9)
         s.U, inv = np.unique(X, axis=0, return_inverse=True)       # cases with the same features: one decision
         s.inv = inv = inv.ravel()
         s.n, s.T = len(s.U), I.T
-        s.a = np.bincount(inv, np.where(I.y == 1, I.v, -q.c_fa * I.w), s.n)
+        s.L = 2 if q.urgent_lane else 1
+        s.nz, s.UL = s.n * s.L, np.tile(s.U, (s.L, 1))              # decisions, and their features
+        s.theta = [q.theta] + ([q.theta_U if q.b_U is not None else None] if s.L > 1 else [])
+        s.a = np.bincount(inv, np.where(I.y == 1, (1 - q.delta) * I.v, -q.c_fa * I.w), s.n)
+        if s.L > 1:
+            s.a = np.r_[s.a, np.bincount(inv, np.where(I.y == 1, q.delta * I.v, 0.), s.n)]
         s.cst = float(I.v[I.y == 1].sum())
         s.A = np.zeros((s.T, s.n))
-        np.add.at(s.A, (I.t, inv), I.s)
+        np.add.at(s.A, (I.t, inv), I.s * (1 + q.work_margin))
         s.K = q.K if q.K is not None and q.K < I.p else None
         s.tol = q.eps / s.ex.Bn                                     # |beta_j| <= Bn and margin eps
-        s.seps = [Separator(s.U, s.K is not None, s.tol) for _ in range(threads)]
+        s.seps = [Separator(s.UL, s.L, s.K is not None, s.tol) for _ in range(threads)]
         s.pool = ThreadPoolExecutor(threads)
         s.env1, s.env, s.envs = environment(), environment(threads), [environment() for _ in range(threads)]
-        s.gsize = size * (I.p + 2)                                  # cases of the groups of the separation
+        s.gsize = size * (I.p + 1 + s.L)                                  # cases of the groups of the separation
         # lower bound of the learning term: dual solution of the SVM
         c = SVC(C=q.C, kernel="linear", tol=1e-5, cache_size=500).fit(I.X, I.y)
         ya = np.zeros(I.N)
@@ -133,8 +163,9 @@ class BranchCut:
 
     def decisions(s):
         pol = s.ex.policy(s.dir)
-        z = np.zeros(s.n)
-        z[s.inv] = pol.route(s.I.X)[0]
+        z = np.zeros(s.nz)
+        for l, x in enumerate(pol.route(s.I.X)[:s.L]):
+            z[l * s.n + s.inv] = x
         return z, pol
 
     # ---------------------------------------------------------------- separation
@@ -143,12 +174,14 @@ class BranchCut:
         lps, jobs = lps or s.lps, []
         frac = np.flatnonzero((z > 1e-4) & (z < 1 - 1e-4))
         for k in range(lps):
-            if k == 0:
-                jobs.append((1e-6, None))
+            lane = None if s.L == 1 or k % (s.L + 1) == s.L else k % (s.L + 1)
+            if k <= s.L and (k == 0 or s.L > 1):
+                jobs.append((1e-6, None, lane))
                 continue
-            pert = s.rng.uniform(size=s.n) * s.rng.choice([.02, .3])
-            i = s.rng.choice(frac) if len(frac) and s.rng.random() < .7 else s.rng.integers(s.n)
-            jobs.append((pert, (int(s.rng.random() < z[i]) ^ 1 if s.rng.random() < .8 else s.rng.integers(2), i, s.rng.choice([.2, .5, .9]))))
+            pert = s.rng.uniform(size=s.nz) * s.rng.choice([.02, .3])
+            f = frac if lane is None else frac[frac // s.n == lane]
+            i = s.rng.choice(f) if len(f) and s.rng.random() < .7 else s.rng.integers(s.nz) if lane is None else lane * s.n + s.rng.integers(s.n)
+            jobs.append((pert, (int(s.rng.random() < z[i]) ^ 1 if s.rng.random() < .8 else s.rng.integers(2), i, s.rng.choice([.2, .5, .9])), lane))
         work = lambda k: [s.seps[k].cut(z, u, *j) for j in jobs[k::s.threads]]
         out = [c for l in s.pool.map(work, range(s.threads)) for c in l if c is not None]
         dirs = [c[2] for c in out]
@@ -171,36 +204,44 @@ class BranchCut:
 
     def pack(s, g, z, u, env, seed):
         """Violated conflicts of a group of cases that do not share any case."""
-        rng, X, z = np.random.default_rng(seed), s.U[g], z[g]
+        g = np.concatenate([g + l * s.n for l in range(s.L)])
+        rng, X, z = np.random.default_rng(seed), s.UL[g], z[g]
         n, k = X.shape
         m = gp.Model(env=env)
         m.Params.Method = 0
         a, b = m.addMVar(n, obj=1 - z + .02 * rng.uniform(size=n)), m.addMVar(n, obj=z + .02 * rng.uniform(size=n))
-        m.addConstr(a.sum() == 1); m.addConstr(b.sum() == 1)
+        m.addConstr(a.sum() == 1)
+        lane = np.arange(n) // (n // s.L)
+        for l in range(s.L):
+            m.addConstr(a[lane == l].sum() == b[lane == l].sum())
         if u is None:
             m.addConstr(X.T @ a - X.T @ b == 0)
         else:
             e, f = m.addMVar(k, obj=u + 1e-6), m.addMVar(k, obj=u + 1e-6)
             m.addConstr(X.T @ a - X.T @ b - e + f == 0)
-        out, both = [], 0
-        while both < 40:
-            m.optimize()
-            if m.Status != GRB.OPTIMAL or m.ObjVal > .6:
-                break
-            x, y = a.X, b.X
-            S, D = np.flatnonzero(x > 1e-8), np.flatnonzero(y > 1e-8)
-            c = np.intersect1d(S, D)
-            if len(c):                                   # the same case cannot be on both sides
-                (a if rng.random() < .5 else b)[int(c[0])].UB = 0
-                both += 1
-                continue
-            r = np.abs(X[S].T @ (x[S] / x[S].sum()) - X[D].T @ (y[D] / y[D].sum()))
-            J = np.flatnonzero(r > s.tol / (2 * k)) if u is not None else np.zeros(0, int)
-            v = (1 - z[S]).sum() + z[D].sum() + (u[J].sum() if len(J) else 0)
-            if np.delete(r, J).sum() < s.tol and v < 1 - 1e-3:
-                out.append((tuple(np.sort(g[S])), tuple(np.sort(g[D])), tuple(J)))
-            for i in np.r_[S, D]:
-                a[int(i)].UB = b[int(i)].UB = 0
+        out, A, B = [], np.ones(n), np.ones(n)          # A, B: cases that can still be used on each side
+        for use in ([None] if s.L == 1 else [*rng.permutation(s.L), None]):         # each lane, and all of them together
+            ok, both = np.ones(n) if use is None else (lane == use) * 1., 0
+            a.UB, b.UB = A * ok, B * ok
+            while both < 40:
+                m.optimize()
+                if m.Status != GRB.OPTIMAL or m.ObjVal > .6:
+                    break
+                x, y = a.X, b.X
+                c = np.flatnonzero((x > 1e-8) & (y > 1e-8))
+                if len(c):                               # the same case cannot be on both sides
+                    i, side = int(c[0]), rng.random() < .5
+                    (a if side else b)[i].UB = (A if side else B)[i] = 0
+                    both += 1
+                    continue
+                c = certificate(X, x, y, s.L, s.tol, u is not None)
+                if c is not None:
+                    S, D, J = c
+                    if (1 - z[S]).sum() + z[D].sum() + (u[J].sum() if len(J) else 0) < 1 - 1e-3:
+                        out.append((tuple(np.sort(g[S])), tuple(np.sort(g[D])), tuple(J)))
+                i = np.flatnonzero((x > 1e-8) | (y > 1e-8))
+                A[i] = B[i] = 0
+                a[i].UB = b[i].UB = 0
         return out
 
     def separate_groups(s, z, u, near, tlim, size=None):
@@ -217,13 +258,19 @@ class BranchCut:
         e = gp.quicksum(s.z[i] for i in D) - gp.quicksum(s.z[i] for i in S)
         return e + (gp.quicksum(s.u[j] for j in J) if J else 0) >= 1 - len(S)
 
-    def cap_cut(s, z, r):
-        L, p = capacity(s.A @ z, s.q.theta, s.q.robust)
-        if s.q.kappa * r >= L - 1e-5 * (1 + L):
-            return None
-        g = p @ s.A
-        k = np.flatnonzero(g > 1e-12)
-        return s.q.kappa * s.r - gp.LinExpr(g[k], [s.z[i] for i in k]) >= L - g @ z
+    def cap_cuts(s, z, r):
+        """Violated capacity cuts, at most one for each lane."""
+        out = []
+        for l, theta in enumerate(s.theta):
+            if theta is None:
+                continue
+            x = z[l * s.n:(l + 1) * s.n]
+            L, p = capacity(s.A @ x, theta, s.q.robust)
+            if s.q.kappa * r < L - 1e-5 * (1 + L):
+                g = p @ s.A
+                k = np.flatnonzero(g > 1e-12)
+                out.append(s.q.kappa * s.r - gp.LinExpr(g[k], [s.z[l * s.n + i] for i in k]) >= L - g @ x)
+        return out
 
     # ---------------------------------------------------------------- learning term for given decisions
     def learn(s, z, u=None):
@@ -231,42 +278,49 @@ class BranchCut:
         beta, or None and a separability cut if no score has these decisions."""
         I, q = s.I, s.q
         J = np.arange(I.p) if u is None else np.flatnonzero(u > .5)
-        one, zero = np.flatnonzero(z > .5), np.flatnonzero(z < .5)
-        B = s.ex.Bn
-        if len(one) and len(zero):
+        B, x = s.ex.Bn, z.reshape(s.L, s.n) > .5
+        lanes = [l for l in range(s.L) if 0 < x[l].sum() < s.n]     # the other lanes do not restrict the score
+        one, zero = [np.flatnonzero(x[l]) for l in lanes], [np.flatnonzero(~x[l]) for l in lanes]
+        if lanes:
             m = gp.Model(env=s.env1)
-            p, d, e = m.addMVar(len(one)), m.addMVar(len(zero)), m.addMVar(len(J), obj=1.)
-            m.addConstr(p.sum() == 1); m.addConstr(d.sum() == 1)
-            D = s.U[one][:, J].T @ p - s.U[zero][:, J].T @ d
+            p, d = [m.addMVar(len(i)) for i in one], [m.addMVar(len(i)) for i in zero]
+            e = m.addMVar(len(J), obj=1.)
+            m.addConstr(gp.quicksum(i.sum() for i in p) == 1)
+            for i, j in zip(p, d):
+                m.addConstr(i.sum() == j.sum())
+            D = sum(s.U[i][:, J].T @ v for i, v in zip(one, p)) - sum(s.U[i][:, J].T @ v for i, v in zip(zero, d))
             m.addConstr(e >= D); m.addConstr(e >= -D)
             m.optimize()
             if m.ObjVal < s.tol * (1 + 1e-6):
-                S, D = one[p.X > 1e-9], zero[d.X > 1e-9]
+                S, D = (np.concatenate([l * s.n + i[v.X > 1e-9] for l, i, v in zip(lanes, c, w)]) for c, w in ((one, p), (zero, d)))
                 return None, (tuple(S), tuple(D), tuple(np.setdiff1d(np.arange(I.p), J)) if u is not None else ()), None
         m = gp.Model(env=s.env)
-        b, b0, nu = m.addMVar(len(J), lb=-B, ub=B), m.addMVar(1, lb=-GRB.INFINITY), m.addMVar(1, lb=-GRB.INFINITY)
+        b, b0 = m.addMVar(len(J), lb=-B, ub=B), m.addMVar(1, lb=-GRB.INFINITY)
         xi = m.addMVar(I.N, obj=q.C)
         y = I.y.astype(float)
         m.addConstr(xi + (y[:, None] * I.X[:, J]) @ b + y[:, None] @ b0 >= 1)
-        c1 = m.addConstr(s.U[one][:, J] @ b - np.ones((len(one), 1)) @ nu >= 0) if len(one) else None
-        c0 = m.addConstr(s.U[zero][:, J] @ b - np.ones((len(zero), 1)) @ nu <= -q.eps) if len(zero) else None
+        con = []
+        for l, i, j in zip(lanes, one, zero):
+            nu = m.addMVar(1, lb=-GRB.INFINITY)
+            con.append((l * s.n + i, m.addConstr(s.U[i][:, J] @ b - np.ones((len(i), 1)) @ nu >= 0)))
+            con.append((l * s.n + j, m.addConstr(s.U[j][:, J] @ b - np.ones((len(j), 1)) @ nu <= -q.eps)))
         m.setObjective(.5 * (b @ b) + q.C * xi.sum())
         m.optimize()
-        act = [k[np.abs(c.Pi) > 1e-9] for k, c in ((one, c1), (zero, c0)) if c is not None]
+        act = [k[np.abs(c.Pi) > 1e-9] for k, c in con]
         beta = np.zeros(I.p); beta[J] = b.X
         return m.ObjVal, np.concatenate(act).astype(int) if act else np.zeros(0, int), beta
 
     # ---------------------------------------------------------------- algorithm
-    def solve(s, start=None, tlim=300., root=.5, gap=1e-3, log=False, sep=True, heur=True, node=8, par=(), small=300):
+    def solve(s, start=None, tlim=300., root=.5, gap=1e-3, log=False, sep=True, heur=True, node=8, par=(), small=300, tree=True):
         """start: initial direction. root: largest fraction of the time in the root.
-        small: with fewer cases, the separation does not use groups."""
+        small: with fewer cases, the separation does not use groups. tree: False to stop after the root."""
         q, t0 = s.q, time.time()
         if start is not None:
             s.policy(start)
         s.start = s.best
         m = s.m = gp.Model(env=environment(s.threads))
-        s.z = m.addVars(s.n, ub=1.)
-        zv = [s.z[i] for i in range(s.n)]
+        s.z = m.addVars(s.nz, ub=1.)
+        zv = [s.z[i] for i in range(s.nz)]
         m.setAttr("Obj", zv, list(-s.a))
         s.r = m.addVar(obj=q.h * s.T)
         s.th = m.addVar(lb=s.R0, obj=1.)
@@ -276,7 +330,9 @@ class BranchCut:
             m.addConstr(s.u.sum() <= s.K)
         uv = [s.u[j] for j in range(s.I.p)] if s.u else None
         m.ObjCon = s.cst
-        m.addConstr(q.kappa * s.r >= gp.LinExpr(s.A.mean(0), zv))
+        m.addConstr(q.kappa * s.r >= gp.LinExpr(s.A.mean(0), zv[:s.n]))
+        if s.L > 1:
+            m.addConstrs(s.z[s.n + i] <= s.z[i] for i in range(s.n))
         # ---- root
         m.Params.Method = 1
         trace, active, tm = [], {}, 0.
@@ -289,8 +345,8 @@ class BranchCut:
             old = trace[max(0, len(trace) - 25)][1]
             if time.time() - t0 > root * tlim or m.ObjVal > s.best * (1 - gap) or (len(trace) > 40 and m.ObjVal - old < 2e-3 * abs(m.ObjVal)):
                 break
-            c = s.cap_cut(z, r)
-            if c is not None:
+            cap = s.cap_cuts(z, r)
+            for c in cap:
                 m.addConstr(c); s.stat["cap"] += 1
             new, dirs = s.separate(z, u, None if s.n < small else 4) if sep else ((), ())
             if sep and s.n >= small:
@@ -301,18 +357,18 @@ class BranchCut:
             s.stat["sep"] += len(new)
             if heur:
                 s.stat["heur"] += sum(s.policy(d) for d in dirs[:4])
-            if c is None and not new:
+            if not cap and not new:
                 break
             if len(trace) % 20 == 0:                                 # remove the cuts that are not active
                 m.optimize()
                 for k in [k for k, v in active.items() if v.Slack < -.2]:
                     m.remove(active.pop(k))
-        s.trace, s.root = trace, m.ObjVal
+        s.trace, s.root, s.active = trace, m.ObjVal, list(active)
         s.troot = time.time() - t0
         info = lambda lb, nodes: dict(obj=s.best, start=s.start, lb=min(lb, s.best), gap=100 * max(0, 1 - lb / s.best), root=s.root,
                                       root_gap=100 * max(0, 1 - s.root / s.best), relax=trace[0][1], nodes=nodes, time=time.time() - t0,
                                       root_time=s.troot, n=s.n, **s.stat)
-        if s.root >= s.best * (1 - gap):
+        if s.root >= s.best * (1 - gap) or not tree:
             return info(s.root, 0)
         # ---- tree
         for x in zv + (uv or []) + [s.r]:
@@ -345,8 +401,7 @@ class BranchCut:
                 if where == GRB.Callback.MIPSOL:
                     z, r, th = np.round(m.cbGetSolution(zv)), m.cbGetSolution(s.r), m.cbGetSolution(s.th)
                     u = np.round(m.cbGetSolution(uv)) if uv else None
-                    c = s.cap_cut(z, r)
-                    if c is not None:
+                    for c in s.cap_cuts(z, r):
                         m.cbLazy(c); s.stat["cap"] += 1
                     V, act, beta = s.learn(z, u)
                     if V is None:
@@ -368,8 +423,7 @@ class BranchCut:
                         return
                     z, r = np.array(m.cbGetNodeRel(zv)), m.cbGetNodeRel(s.r)
                     u = np.array(m.cbGetNodeRel(uv)) if uv else None
-                    c = s.cap_cut(z, r)
-                    if c is not None:
+                    for c in s.cap_cuts(z, r):
                         m.cbLazy(c); s.stat["cap"] += 1
                     if sep:
                         new, dirs = s.separate(z, u, node if s.n < small else 2)
@@ -394,78 +448,51 @@ class BranchCut:
         return info(max(m.ObjBound, s.root), int(m.NodeCount))
 
 
-def test():
-    """Instances with two features: all the orders of the cases are enumerated."""
+def two_lanes(par):
+    """Parameters with an urgent and a standard lane: the urgent one has a quarter of the limit on the backlog, and a
+    positive in the standard lane loses 20% of its value."""
+    return dataclasses.replace(par, urgent_lane=True, delta=.2, b_U=par.b / 4, alpha_U=.05)
+
+
+def check(a):
+    """An instance with two features: all the orders of the cases are enumerated."""
     import synthetic
+    k, lanes, small = a
     q0 = dataclasses.replace(synthetic.setting().par, h=5)
-    for k in range(6):
-        a = M.window(synthetic.generate(1000 + k, 1, 1)[0], 0, 6)
-        X = a.X[:, [0, 2]].copy()
-        if k % 2 == 0:
-            X[:, 1] = X[:, 1].round(0)
-        w = slice(0, 45 + 10 * k)
-        I = Instance(X[w], a.y[w], a.v[w], a.s[w], a.t[w], a.T)
-        q = dataclasses.replace(q0, C=[.01, 1.][k % 2])
-        b = BranchCut(I, q)
-        i, j = np.triu_indices(I.N, 1)
-        e = I.X[i] - I.X[j]
-        e = e[np.abs(e).sum(1) > 0]
-        an = np.unique(np.mod(np.arctan2(e[:, 1], e[:, 0]) + np.pi / 2, np.pi).round(12))
-        an = np.r_[an, an + np.pi]
-        mid = (an + np.r_[an[1:], an[0] + 2 * np.pi]) / 2
-        ops = min(b.ex.operational(I.X @ [np.cos(x), np.sin(x)])[0] for x in mid)
-        tot = min(b.ex(np.array([np.cos(x), np.sin(x)])) for x in mid)
-        r = b.solve(tlim=60, gap=1e-4, start=np.ones(2), small=[300, 0][len(sys.argv) > 2])
-        print(k, "N", I.N, "orders", len(mid), "enumeration: at least %.4f, at most %.4f" % (ops + b.R0, tot),
-              {x: round(r[x], 4) for x in ("relax", "root", "lb", "obj", "nodes", "time", "sep", "cap", "opt")},
-              "ok" if ops + b.R0 <= r["obj"] + 1e-6 and r["lb"] <= tot + 1e-6 and r["obj"] <= tot * (1 + 2e-4) + 1e-6 else "ERROR", flush=True)
+    if lanes == 2:                                                  # parameters for which both lanes are used
+        q0 = dataclasses.replace(two_lanes(q0), h=25, delta=.05, b_U=.05, alpha_U=.01)
+    a = M.window(synthetic.generate(1000 + k, 1, 1)[0], 0, 6)
+    X = a.X[:, [0, 2]].copy()
+    if k % 2 == 0:
+        X[:, 1] = X[:, 1].round(0)
+    w = slice(0, 45 + 10 * k)
+    I = Instance(X[w], a.y[w], a.v[w], a.s[w], a.t[w], a.T)
+    q = dataclasses.replace(q0, C=[.01, 1.][k % 2])
+    b = BranchCut(I, q)
+    i, j = np.triu_indices(I.N, 1)
+    e = I.X[i] - I.X[j]
+    e = e[np.abs(e).sum(1) > 0]
+    an = np.unique(np.mod(np.arctan2(e[:, 1], e[:, 0]) + np.pi / 2, np.pi).round(12))
+    an = np.r_[an, an + np.pi]
+    mid = (an + np.r_[an[1:], an[0] + 2 * np.pi]) / 2
+    ops = min(b.ex.operational(I.X @ [np.cos(x), np.sin(x)])[0] for x in mid)
+    tot = min(b.ex(np.array([np.cos(x), np.sin(x)])) for x in mid)
+    r = b.solve(tlim=60, gap=1e-4, start=np.ones(2), small=small)
+    good = ops + b.R0 <= r["obj"] + 1e-6 and r["lb"] <= tot + 1e-6 and r["obj"] <= tot * (1 + 2e-4) + 1e-6
+    z = b.decisions()[0]
+    return good, (f"lanes {lanes} (standard {int(z[:b.n].sum() - z[b.n:].sum()) if lanes == 2 else 0}, urgent {int(z[-b.n:].sum())}) groups {small == 0} N {I.N} orders {len(mid)} enumeration: at least {ops + b.R0:.4f}, at most {tot:.4f} "
+                  + str({x: round(float(r[x]), 4) for x in ("relax", "root", "lb", "obj", "nodes", "time", "sep", "cap", "opt")}))
 
 
-def one(a):
-    """One instance (its first T shifts) and one method, from the same initial policy."""
-    import ieee, nyc, synthetic
-    from sqope import solve_sqope
-    data, k, C, T, method, tl = a
-    if data == "synthetic":
-        I, st = synthetic.generate(1000 + k, 1, 1)[0], synthetic.setting()
-    elif data == "nyc":
-        I, st = nyc.instance(k, 250)[0], nyc.setting()
-    else:
-        I, _, lv = ieee.instance(k, "amount")
-        st = ieee.setting(lv)
-    I = M.window(I, 0, T) if T < I.T else I
-    q = dataclasses.replace(st.par, C=C)
-    np.random.seed(0)
-    h = M.fit_sqope(I, C, st, q, 1500)
-    row = dict(data=data, k=k, T=I.T, N=I.N, p=I.p, C=C, method=method, limit=tl)
-    if method == "MOSEK":
-        p = solve_sqope(I, dataclasses.replace(q, norm_bound=h.info["norm_bound"], time_limit=tl, threads=2), warm=h)
-        o = min(h.info["obj"], p.info["obj"])
-        lb = min(p.info["bound"], o)
-        return dict(row, obj=o, start=h.info["obj"], lb=lb, gap=100 * (1 - lb / o), nodes=p.info["nodes"], time=p.info["wall_time"])
-    r = BranchCut(I, q).solve(h.beta / np.linalg.norm(h.beta), tl, sep=method != "no separability cuts", heur=method != "no dual directions",
-                           small=10**9 if method == "no groups" else 300)
-    return dict(row, **r)
-
-
-def run(tl=120., full=300., workers=2):
-    import pandas as pd
+def test():
     from concurrent.futures import ProcessPoolExecutor
-    R = os.path.join(HERE, "..", "results", "")
-    pick = lambda f: pd.read_csv(R + f).query("method == 'SQOPE'")
-    S, Y, F = pick("synthetic.csv").query("scenario == 'both'"), pick("nyc_2016_2019.csv").query("first_day == 250"), pick("ieee.csv").query("times == 'amount'")
-    base = [("synthetic", int(r.instance), float(r.C)) for r in S.itertuples() if r.instance < 3]
-    base += [("nyc", str(r.boro), float(r.C)) for r in Y.itertuples() if str(r.boro) in "125"]
-    base += [("ieee", int(r.first_day), float(r.C)) for r in list(F.itertuples())[:3]]
-    jobs = [(*b, T, m, tl if T < 90 else full) for T in (5, 10, 20, 999) for b in base for m in ("branch and cut", "MOSEK")]
-    jobs += [(*b, 10, m, tl) for b in base for m in ("no separability cuts", "no dual directions")]
-    jobs += [(*b, 20, "no groups", tl) for b in base]
-    rows = []
-    with ProcessPoolExecutor(workers) as ex:
-        for x in ex.map(one, jobs):
-            rows.append(x)
-            pd.DataFrame(rows).to_csv(R + "branchcut.csv", index=False)
+    good = True
+    with ProcessPoolExecutor(4) as ex:
+        for ok, text in ex.map(check, [(k, l, g) for l in (1, 2) for g in (300, 0) for k in range(6)]):
+            print(text, "ok" if ok else "ERROR", flush=True)
+            good = good and ok
+    return good
 
 
 if __name__ == "__main__":
-    run() if sys.argv[1:] == ["run"] else test()
+    sys.exit(0 if test() else 1)
