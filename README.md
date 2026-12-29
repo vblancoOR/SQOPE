@@ -60,7 +60,7 @@ The branch and cut needs Gurobi, also with a license that is free for academia:
 ```bash
 cd code
 python branchcut.py          # check against enumeration in small instances
-python branchcut.py run      # results/branchcut.csv, comparison with MOSEK (about one hour)
+python branchcut.py run      # results/branchcut.csv, comparison with MOSEK (about two hours)
 ```
 
 A small example:

@@ -8,6 +8,7 @@ The coefficients of the score and the big-M constraints are not in the master pr
 Gurobi manages the tree. The cuts are separated here, in the root and in the nodes.
 
     python branchcut.py             check against enumeration in small instances with two features
+    python branchcut.py test groups the same check with the separation in groups
     python branchcut.py run         results/branchcut.csv, comparison with the conic model in MOSEK
 """
 import dataclasses
@@ -86,7 +87,7 @@ class Separator:
 
 
 class BranchCut:
-    def __init__(s, I, q, threads=2, lps=32, seed=0):
+    def __init__(s, I, q, threads=2, lps=32, seed=0, size=8):
         """I: instance, q: parameters (single lane), threads: for Gurobi and for the separation."""
         assert not q.urgent_lane
         s.I, s.q, s.threads, s.lps, s.rng = I, q, threads, lps, np.random.default_rng(seed)
@@ -103,7 +104,8 @@ class BranchCut:
         s.tol = q.eps / s.ex.Bn                                     # |beta_j| <= Bn and margin eps
         s.seps = [Separator(s.U, s.K is not None, s.tol) for _ in range(threads)]
         s.pool = ThreadPoolExecutor(threads)
-        s.env1, s.env = environment(), environment(threads)
+        s.env1, s.env, s.envs = environment(), environment(threads), [environment() for _ in range(threads)]
+        s.gsize = size * (I.p + 2)                                  # cases of the groups of the separation
         # lower bound of the learning term: dual solution of the SVM
         c = SVC(C=q.C, kernel="linear", tol=1e-5, cache_size=500).fit(I.X, I.y)
         ya = np.zeros(I.N)
@@ -152,6 +154,64 @@ class BranchCut:
         dirs = [c[2] for c in out]
         return {c[0] for c in out if c[1] > 1e-3}, dirs
 
+    def groups(s, near, size):
+        """Partition of the cases into groups, at random or by closeness (random projections that halve the groups)."""
+        o = s.rng.permutation(s.n)
+        if not near:
+            return np.array_split(o, max(1, s.n // size))
+        out, todo, sd = [], [o], 1 / np.maximum(1e-9, s.U.std(0))
+        while todo:
+            i = todo.pop()
+            if len(i) <= 1.5 * size:
+                out.append(i)
+                continue
+            k = np.argsort(s.U[i] @ (sd * s.rng.normal(size=s.U.shape[1])), kind="stable")
+            todo += [i[k[:len(i) // 2]], i[k[len(i) // 2:]]]
+        return out
+
+    def pack(s, g, z, u, env, seed):
+        """Violated conflicts of a group of cases that do not share any case."""
+        rng, X, z = np.random.default_rng(seed), s.U[g], z[g]
+        n, k = X.shape
+        m = gp.Model(env=env)
+        m.Params.Method = 0
+        a, b = m.addMVar(n, obj=1 - z + .02 * rng.uniform(size=n)), m.addMVar(n, obj=z + .02 * rng.uniform(size=n))
+        m.addConstr(a.sum() == 1); m.addConstr(b.sum() == 1)
+        if u is None:
+            m.addConstr(X.T @ a - X.T @ b == 0)
+        else:
+            e, f = m.addMVar(k, obj=u + 1e-6), m.addMVar(k, obj=u + 1e-6)
+            m.addConstr(X.T @ a - X.T @ b - e + f == 0)
+        out, both = [], 0
+        while both < 40:
+            m.optimize()
+            if m.Status != GRB.OPTIMAL or m.ObjVal > .6:
+                break
+            x, y = a.X, b.X
+            S, D = np.flatnonzero(x > 1e-8), np.flatnonzero(y > 1e-8)
+            c = np.intersect1d(S, D)
+            if len(c):                                   # the same case cannot be on both sides
+                (a if rng.random() < .5 else b)[int(c[0])].UB = 0
+                both += 1
+                continue
+            r = np.abs(X[S].T @ (x[S] / x[S].sum()) - X[D].T @ (y[D] / y[D].sum()))
+            J = np.flatnonzero(r > s.tol / (2 * k)) if u is not None else np.zeros(0, int)
+            v = (1 - z[S]).sum() + z[D].sum() + (u[J].sum() if len(J) else 0)
+            if np.delete(r, J).sum() < s.tol and v < 1 - 1e-3:
+                out.append((tuple(np.sort(g[S])), tuple(np.sort(g[D])), tuple(J)))
+            for i in np.r_[S, D]:
+                a[int(i)].UB = b[int(i)].UB = 0
+        return out
+
+    def separate_groups(s, z, u, near, tlim, size=None):
+        """Disjoint conflicts in small groups of cases, in all the groups or until the time limit."""
+        z, t0 = np.clip(z, 0, 1), time.time()
+        G = s.groups(near, size or s.gsize)
+        s.rng.shuffle(G) if len(G) > 1 and near else None
+        seeds = s.rng.integers(2**31, size=len(G))
+        work = lambda k: [c for g, e in list(zip(G, seeds))[k::s.threads] if time.time() - t0 < tlim for c in s.pack(g, z, u, s.envs[k], e)]
+        return {c for l in s.pool.map(work, range(s.threads)) for c in l}
+
     def expr(s, c):
         S, D, J = c
         e = gp.quicksum(s.z[i] for i in D) - gp.quicksum(s.z[i] for i in S)
@@ -197,8 +257,9 @@ class BranchCut:
         return m.ObjVal, np.concatenate(act).astype(int) if act else np.zeros(0, int), beta
 
     # ---------------------------------------------------------------- algorithm
-    def solve(s, start=None, tlim=300., root=.3, gap=1e-3, log=False, sep=True, heur=True, node=8, par=()):
-        """start: initial direction. root: largest fraction of the time in the root."""
+    def solve(s, start=None, tlim=300., root=.5, gap=1e-3, log=False, sep=True, heur=True, node=8, par=(), small=300):
+        """start: initial direction. root: largest fraction of the time in the root.
+        small: with fewer cases, the separation does not use groups."""
         q, t0 = s.q, time.time()
         if start is not None:
             s.policy(start)
@@ -218,9 +279,11 @@ class BranchCut:
         m.addConstr(q.kappa * s.r >= gp.LinExpr(s.A.mean(0), zv))
         # ---- root
         m.Params.Method = 1
-        trace, stall, active = [], 0, {}
+        trace, active, tm = [], {}, 0.
         while True:
+            t1 = time.time()
             m.optimize()
+            tm += time.time() - t1
             z, r, u = np.array(m.getAttr("X", zv)), s.r.X, np.array(m.getAttr("X", uv)) if uv else None
             trace.append((time.time() - t0, m.ObjVal))
             old = trace[max(0, len(trace) - 25)][1]
@@ -229,7 +292,9 @@ class BranchCut:
             c = s.cap_cut(z, r)
             if c is not None:
                 m.addConstr(c); s.stat["cap"] += 1
-            new, dirs = s.separate(z, u) if sep else ((), ())
+            new, dirs = s.separate(z, u, None if s.n < small else 4) if sep else ((), ())
+            if sep and s.n >= small:
+                new = new | s.separate_groups(z, u, len(trace) % 2, 3 + tm / len(trace))
             for k in new:
                 if k not in active:
                     active[k] = m.addConstr(s.expr(k))
@@ -242,7 +307,7 @@ class BranchCut:
                 m.optimize()
                 for k in [k for k, v in active.items() if v.Slack < -.2]:
                     m.remove(active.pop(k))
-        s.root = m.ObjVal
+        s.trace, s.root = trace, m.ObjVal
         s.troot = time.time() - t0
         info = lambda lb, nodes: dict(obj=s.best, start=s.start, lb=min(lb, s.best), gap=100 * max(0, 1 - lb / s.best), root=s.root,
                                       root_gap=100 * max(0, 1 - s.root / s.best), relax=trace[0][1], nodes=nodes, time=time.time() - t0,
@@ -307,7 +372,9 @@ class BranchCut:
                     if c is not None:
                         m.cbLazy(c); s.stat["cap"] += 1
                     if sep:
-                        new, dirs = s.separate(z, u, node)
+                        new, dirs = s.separate(z, u, node if s.n < small else 2)
+                        if s.n >= small:
+                            new = new | s.separate_groups(z, u, s.rng.integers(2), .5)
                         for k in new:
                             m.cbLazy(s.expr(k))
                         s.stat["sep"] += len(new)
@@ -348,7 +415,7 @@ def test():
         mid = (an + np.r_[an[1:], an[0] + 2 * np.pi]) / 2
         ops = min(b.ex.operational(I.X @ [np.cos(x), np.sin(x)])[0] for x in mid)
         tot = min(b.ex(np.array([np.cos(x), np.sin(x)])) for x in mid)
-        r = b.solve(tlim=60, gap=1e-4, start=np.ones(2))
+        r = b.solve(tlim=60, gap=1e-4, start=np.ones(2), small=[300, 0][len(sys.argv) > 2])
         print(k, "N", I.N, "orders", len(mid), "enumeration: at least %.4f, at most %.4f" % (ops + b.R0, tot),
               {x: round(r[x], 4) for x in ("relax", "root", "lb", "obj", "nodes", "time", "sep", "cap", "opt")},
               "ok" if ops + b.R0 <= r["obj"] + 1e-6 and r["lb"] <= tot + 1e-6 and r["obj"] <= tot * (1 + 2e-4) + 1e-6 else "ERROR", flush=True)
@@ -376,11 +443,12 @@ def one(a):
         o = min(h.info["obj"], p.info["obj"])
         lb = min(p.info["bound"], o)
         return dict(row, obj=o, start=h.info["obj"], lb=lb, gap=100 * (1 - lb / o), nodes=p.info["nodes"], time=p.info["wall_time"])
-    r = BranchCut(I, q).solve(h.beta / np.linalg.norm(h.beta), tl, sep=method != "no separability cuts", heur=method != "no dual directions")
+    r = BranchCut(I, q).solve(h.beta / np.linalg.norm(h.beta), tl, sep=method != "no separability cuts", heur=method != "no dual directions",
+                           small=10**9 if method == "no groups" else 300)
     return dict(row, **r)
 
 
-def run(tl=120., workers=3):
+def run(tl=120., full=300., workers=2):
     import pandas as pd
     from concurrent.futures import ProcessPoolExecutor
     R = os.path.join(HERE, "..", "results", "")
@@ -389,8 +457,9 @@ def run(tl=120., workers=3):
     base = [("synthetic", int(r.instance), float(r.C)) for r in S.itertuples() if r.instance < 3]
     base += [("nyc", str(r.boro), float(r.C)) for r in Y.itertuples() if str(r.boro) in "125"]
     base += [("ieee", int(r.first_day), float(r.C)) for r in list(F.itertuples())[:3]]
-    jobs = [(*b, T, m, tl) for T in (5, 10, 20, 999) for b in base for m in ("branch and cut", "MOSEK")]
+    jobs = [(*b, T, m, tl if T < 90 else full) for T in (5, 10, 20, 999) for b in base for m in ("branch and cut", "MOSEK")]
     jobs += [(*b, 10, m, tl) for b in base for m in ("no separability cuts", "no dual directions")]
+    jobs += [(*b, 20, "no groups", tl) for b in base]
     rows = []
     with ProcessPoolExecutor(workers) as ex:
         for x in ex.map(one, jobs):
